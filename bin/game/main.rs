@@ -656,6 +656,10 @@ struct Autopilot {
     r_presses: u32,
     /// Sim time the chase route to a scrap-holding raider was last planned.
     raider_routed_at: Option<f32>,
+    /// Spots the car wedged on despite backing out; routes avoid them.
+    blocked: Vec<rapier3d::math::Vec3>,
+    /// Last proactive three-point turn (sim time).
+    turned_at: Option<f32>,
 }
 
 fn autopilot_requested() -> bool {
@@ -1606,7 +1610,13 @@ impl Game {
         {
             self.route_replanned_at = now;
             if let Some(placement) =
-                beacon::route_toward(&self.physics, &self.terrain_body, position.into(), goal.into())
+                beacon::route_toward(
+                    &self.physics,
+                    &self.terrain_body,
+                    position.into(),
+                    goal.into(),
+                    self.autopilot.as_ref().map_or(&[][..], |p| &p.blocked),
+                )
             {
                 log::info!(
                     "Off route by {:.0} m — re-planned: {}",
@@ -1647,6 +1657,7 @@ impl Game {
                 &self.terrain_body,
                 position.into(),
                 self.contact_marker_pos.into(),
+                self.autopilot.as_ref().map_or(&[][..], |p| &p.blocked),
             )
             .map(|p| {
                 log::info!("Autopilot contact route: {}", p.describe());
@@ -1673,6 +1684,7 @@ impl Game {
                     &self.terrain_body,
                     position.into(),
                     self.raider_pos.into(),
+                    self.autopilot.as_ref().map_or(&[][..], |p| &p.blocked),
                 )
                 .map(|p| p.route)
                 .unwrap_or_default();
@@ -1752,10 +1764,52 @@ impl Game {
         self.input.forward = drive;
         self.input.steer_right = bearing > 8.0;
         self.input.steer_left = bearing < -8.0;
+        // Waypoint far off to the side at a crawl: a three-point turn
+        // beats grinding an arc into the wall beside it.
+        if drive
+            && !stuck
+            && bearing.abs() > 75.0
+            && speed < 1.0
+            && pilot.turned_at.is_none_or(|t| now - t > 4.0)
+        {
+            pilot.turned_at = Some(now);
+            pilot.reverse_right = bearing < 0.0;
+            pilot.reverse_until = Some(now + 1.2);
+            log::info!("Autopilot three-point turn (bearing {bearing:.0}°)");
+            return;
+        }
         if stuck {
             pilot.anchor = None;
             self.stuck_hint = false;
             self.stuck = recovery::StuckDetector::default();
+            if pilot.back_outs == 2 {
+                // Two back-outs failed here: close this spot (and the
+                // ground just ahead of the nose) and re-plan around it.
+                let forward = chase::horizontal_forward(pose.rotation * car_forward_local(), up);
+                let wedge: rapier3d::math::Vec3 = (position + forward * 1.0).into();
+                pilot.blocked.push(wedge);
+                if pilot.blocked.len() > 16 {
+                    pilot.blocked.remove(0);
+                }
+                let blocked = pilot.blocked.clone();
+                if let Some(placement) = beacon::route_toward(
+                    &self.physics,
+                    &self.terrain_body,
+                    position.into(),
+                    goal.into(),
+                    &blocked,
+                ) {
+                    log::info!(
+                        "Autopilot re-routes around a wedge ({} blocked): {}",
+                        blocked.len(),
+                        placement.describe()
+                    );
+                    self.set_beacon_route(&placement.route);
+                }
+            }
+            let Some(pilot) = self.autopilot.as_mut() else {
+                return;
+            };
             if pilot.back_outs < 3 {
                 pilot.back_outs += 1;
                 pilot.back_out_progress = progress;
@@ -2681,6 +2735,7 @@ impl Game {
                     &self.terrain_body,
                     car.into(),
                     self.ridge_beacon_pos.into(),
+                    &[],
                 )
                 .map(|p| p.route)
                 .unwrap_or_default();
@@ -2702,6 +2757,7 @@ impl Game {
                     &self.terrain_body,
                     car.into(),
                     self.scrap_beacon_pos.into(),
+                    &[],
                 )
                 .map(|p| p.route)
                 .unwrap_or_default();

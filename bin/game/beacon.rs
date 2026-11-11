@@ -221,6 +221,9 @@ const SEARCH_RANGE: f32 = 70.0;
 const MAX_BUMP: f32 = 0.2;
 /// Route points are kept every this many grid cells (~2 m).
 const ROUTE_EVERY: usize = 4;
+/// Cells this close to an `avoid` point (a spot the car got wedged on)
+/// are closed even if the grid calls them climbable.
+const AVOID_RADIUS: f32 = 2.0;
 
 /// Regular (along, around) grid over a torus or cylinder, centred on the
 /// car. Spheres have no seam-free chart here and use the fallback.
@@ -293,7 +296,12 @@ impl RouteSearch {
         (-1, 1),
     ];
 
-    pub fn new(physics: &Physics, terrain: &TerrainBody, origin: Vec3) -> Option<Self> {
+    pub fn new(
+        physics: &Physics,
+        terrain: &TerrainBody,
+        origin: Vec3,
+        avoid: &[Vec3],
+    ) -> Option<Self> {
         let start = physics.terrain_surface_point(terrain, origin)?;
         let chart = Chart::new(terrain, start)?;
         let half = (SEARCH_RANGE / GRID_STEP).round() as usize;
@@ -334,6 +342,12 @@ impl RouteSearch {
         // difference across the cell) taller than the chassis clears.
         let passable: Vec<bool> = (0..nu * nv)
             .map(|c| {
+                let avoided = ground[c].is_some_and(|g| {
+                    avoid.iter().any(|a| a.distance_squared(g) < AVOID_RADIUS * AVOID_RADIUS)
+                });
+                if avoided {
+                    return false;
+                }
                 let steep = Self::NEIGHBOURS
                     .iter()
                     .any(|&d| neighbour(c, d).is_none_or(|n| grade(c, n) > MAX_CLIMB_SLOPE));
@@ -470,7 +484,7 @@ pub fn place(
     let routed = (|| {
         let design = surface_position(physics, terrain, origin, forward, right, ahead, lateral)?;
         let start = physics.terrain_surface_point(terrain, origin)?;
-        let search = RouteSearch::new(physics, terrain, origin)?;
+        let search = RouteSearch::new(physics, terrain, origin, &[])?;
         let distance = ahead.hypot(lateral);
         let min_straight = (0.75 * distance).max(claim_radius + 10.0);
         let detour_from = 1.5 * distance;
@@ -518,14 +532,15 @@ pub fn place(
 }
 
 /// Climbable route from the car to the reachable spot nearest `goal`
-/// (which may itself sit behind a wall). Used by the debug autopilot.
+/// (which may itself sit behind a wall), steering clear of `avoid` spots.
 pub fn route_toward(
     physics: &Physics,
     terrain: &TerrainBody,
     origin: Vec3,
     goal: Vec3,
+    avoid: &[Vec3],
 ) -> Option<Placement> {
-    let search = RouteSearch::new(physics, terrain, origin)?;
+    let search = RouteSearch::new(physics, terrain, origin, avoid)?;
     let (cell, _) = search
         .reached()
         .map(|(c, g)| (c, g.distance(goal)))
@@ -550,7 +565,7 @@ pub fn route_away(
     threat: Vec3,
     max_cost: f32,
 ) -> Option<Placement> {
-    let search = RouteSearch::new(physics, terrain, origin)?;
+    let search = RouteSearch::new(physics, terrain, origin, &[])?;
     let (cell, _) = search
         .reached()
         .filter(|&(c, _)| search.cost[c] <= max_cost)
@@ -756,6 +771,19 @@ mod tests {
         assert_on_surface(&physics, &terrain, away.position);
     }
 
+    #[test]
+    fn route_toward_detours_around_avoided_spots() {
+        let (physics, terrain, radius) = flat_terrain(WorldShape::Torus, 128);
+        let origin = Vec3::new(80.0 + radius + 0.5, 0.0, 0.0);
+        let goal = Vec3::new(80.0 + radius + 0.5, 20.0, 0.0);
+        let direct = route_toward(&physics, &terrain, origin, goal, &[]).unwrap();
+        let wedge = direct.route[direct.route.len() / 2];
+        let detour = route_toward(&physics, &terrain, origin, goal, &[wedge]).unwrap();
+        assert!(detour.route_length > direct.route_length);
+        assert!(detour.route.iter().all(|p| p.distance(wedge) > AVOID_RADIUS - 0.5));
+        assert!(detour.position.distance(direct.position) < 1.0);
+    }
+
     /// Headless check on the shipped map: from the default spawn and from
     /// spots the car can reach around it (where a chase may leave it), the
     /// scrap depot and the ridge cache after it must have climbable routes.
@@ -840,7 +868,7 @@ mod tests {
         mission(origin, spawn_forward);
         // Post-chase-like starts: reachable spots 8–30 m from spawn in
         // spread-out directions, each facing away from spawn.
-        let search = RouteSearch::new(&physics, &terrain, origin).unwrap();
+        let search = RouteSearch::new(&physics, &terrain, origin, &[]).unwrap();
         let ground = physics.terrain_surface_point(&terrain, origin).unwrap();
         let mut starts: Vec<Vec3> = Vec::new();
         for (_, g) in search.reached() {
