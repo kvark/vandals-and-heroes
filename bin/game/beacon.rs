@@ -541,6 +541,32 @@ pub fn route_toward(
     })
 }
 
+/// Climbable route from `origin` to the reachable spot farthest from
+/// `threat` within `max_cost` of route cost: where a fleeing raider runs.
+pub fn route_away(
+    physics: &Physics,
+    terrain: &TerrainBody,
+    origin: Vec3,
+    threat: Vec3,
+    max_cost: f32,
+) -> Option<Placement> {
+    let search = RouteSearch::new(physics, terrain, origin)?;
+    let (cell, _) = search
+        .reached()
+        .filter(|&(c, _)| search.cost[c] <= max_cost)
+        .map(|(c, g)| (c, g.distance(threat)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (route, route_length, max_slope) = search.route(terrain, cell);
+    let ground = *route.last()?;
+    Some(Placement {
+        position: ground + terrain.up(ground) * HEIGHT,
+        max_slope,
+        route,
+        route_length,
+        candidate: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,6 +741,19 @@ mod tests {
         assert!(placed.route_length >= placed.position.distance(origin) - HEIGHT - 0.5);
         assert_on_surface(&physics, &terrain, placed.position);
         assert!(placed.position.distance(origin) > 14.0);
+    }
+
+    #[test]
+    fn route_away_runs_from_the_threat_over_climbable_ground() {
+        let (physics, terrain, radius) = flat_terrain(WorldShape::Torus, 128);
+        let origin = Vec3::new(80.0 + radius + 0.5, 0.0, 0.0);
+        let threat = origin - Vec3::Y * 10.0;
+        let away = route_away(&physics, &terrain, origin, threat, 40.0).unwrap();
+        assert!(away.climbable(), "{}", away.max_slope);
+        assert!(away.route.len() > 2);
+        assert!(away.position.distance(threat) > origin.distance(threat) + 20.0);
+        assert!(away.route_length < 40.0 + 1.0);
+        assert_on_surface(&physics, &terrain, away.position);
     }
 
     /// Headless check on the shipped map: from the default spawn and from
