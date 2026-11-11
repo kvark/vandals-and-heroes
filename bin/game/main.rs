@@ -676,7 +676,7 @@ fn autopilot_requested() -> bool {
 }
 
 /// Autopilot steers straight at a scrap-holding raider inside this range.
-const AUTOPILOT_RAIDER_DIRECT: f32 = 18.0;
+const AUTOPILOT_RAIDER_DIRECT: f32 = 26.0;
 /// HUD/autopilot steer at the first route point at least this far ahead.
 const ROUTE_LOOKAHEAD: f32 = 3.0;
 /// Further than this from the route counts as having left it.
@@ -1768,7 +1768,7 @@ impl Game {
         // beats grinding an arc into the wall beside it.
         if drive
             && !stuck
-            && bearing.abs() > 75.0
+            && bearing.abs() > 60.0
             && speed < 1.0
             && pilot.turned_at.is_none_or(|t| now - t > 4.0)
         {
