@@ -2,7 +2,8 @@
 //!
 //! Distance is the straight-line distance used by the collection trigger. The
 //! bearing uses wrapped surface coordinates on cylinders/tori, avoiding a
-//! chord through the world. This is a steering hint, not terrain pathfinding.
+//! chord through the world. [`follow_route`] turns a climbable route from
+//! `beacon.rs` into the next waypoint to steer at plus the distance left.
 
 use nalgebra::Vector3;
 use std::{f32::consts::PI, fmt};
@@ -100,6 +101,52 @@ pub fn guidance(
     Guidance {
         distance,
         bearing_degrees,
+    }
+}
+
+/// Where a car stands relative to a climbable route (ground points).
+#[derive(Debug, PartialEq)]
+pub struct RouteFix {
+    /// Index of the nearest route point reached so far (never moves back).
+    pub progress: usize,
+    /// Next point to steer at: the first route point at least `lookahead`
+    /// away from the car past `progress`, else the goal itself.
+    pub target: Vector3<f32>,
+    /// Car → target, then along the rest of the route, then on to the goal.
+    pub remaining: f32,
+    /// Distance from the car to the nearest route point in the window.
+    pub off_route: f32,
+}
+
+/// Advance along `route` from `progress` (looking at most 8 points ahead so
+/// a route folding back on itself cannot skip a loop) and pick the waypoint
+/// the HUD and the autopilot both steer at.
+pub fn follow_route(
+    route: &[Vector3<f32>],
+    progress: usize,
+    position: Vector3<f32>,
+    goal: Vector3<f32>,
+    lookahead: f32,
+) -> RouteFix {
+    let off = |i: usize| (route[i] - position).norm();
+    let start = progress.min(route.len());
+    let nearest = (start..route.len().min(start + 8)).min_by(|&a, &b| off(a).total_cmp(&off(b)));
+    let progress = nearest.unwrap_or(start);
+    let off_route = nearest.map_or(f32::INFINITY, off);
+    let next = (progress..route.len()).find(|&i| off(i) >= lookahead);
+    let (target, remaining) = match next {
+        Some(i) => {
+            let along: f32 = route[i..].windows(2).map(|w| (w[1] - w[0]).norm()).sum();
+            let tail = route.last().map_or(0.0, |&last| (goal - last).norm());
+            (route[i], off(i) + along + tail)
+        }
+        None => (goal, (goal - position).norm()),
+    };
+    RouteFix {
+        progress,
+        target,
+        remaining,
+        off_route,
     }
 }
 
@@ -261,5 +308,33 @@ mod tests {
             };
             assert_eq!(result.to_string(), expected);
         }
+    }
+    #[test]
+    fn route_fix_steers_at_the_next_waypoint_and_counts_the_rest() {
+        let route: Vec<_> = (0..6).map(|i| Vector3::new(i as f32 * 2.0, 0.0, 0.0)).collect();
+        let goal = Vector3::new(10.0, 0.0, 4.0);
+        let fix = follow_route(&route, 0, Vector3::new(2.2, 1.0, 0.0), goal, 3.0);
+        assert_eq!(fix.progress, 1);
+        assert_eq!(fix.target, route[3]);
+        near(fix.off_route, 1.0198);
+        // |car→(6,0,0)| + 4 m of route + 4 m route end → goal.
+        near(fix.remaining, (route[3] - Vector3::new(2.2, 1.0, 0.0)).norm() + 4.0 + 4.0);
+        // Progress never goes backwards, and past the end it aims at the goal.
+        let end = follow_route(&route, 5, Vector3::new(9.5, 0.0, 0.0), goal, 3.0);
+        assert_eq!(end.progress, 5);
+        assert_eq!(end.target, goal);
+        near(end.remaining, (goal - Vector3::new(9.5, 0.0, 0.0)).norm());
+    }
+
+    #[test]
+    fn route_fix_without_a_route_is_straight_and_reports_far_off_route() {
+        let goal = Vector3::new(5.0, 0.0, 0.0);
+        let fix = follow_route(&[], 3, Vector3::zeros(), goal, 3.0);
+        assert_eq!(fix.target, goal);
+        near(fix.remaining, 5.0);
+        assert!(fix.off_route.is_infinite());
+        let route = [Vector3::new(0.0, 30.0, 0.0), Vector3::new(4.0, 30.0, 0.0)];
+        let stray = follow_route(&route, 0, Vector3::zeros(), goal, 3.0);
+        near(stray.off_route, 30.0);
     }
 }
