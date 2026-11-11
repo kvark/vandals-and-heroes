@@ -17,6 +17,7 @@ mod chase;
 mod contact;
 mod navigation;
 mod recovery;
+mod reputation;
 mod snow;
 
 pub struct Wheel {
@@ -613,6 +614,8 @@ pub struct Game {
     contacts_started: u32,
     /// Hull the current contact's bumps have taken.
     contact_damage_taken: f32,
+    /// Persistent heroes-vs-vandals score (file natively, localStorage on web).
+    reputation: reputation::Reputation,
 }
 
 #[derive(Default)]
@@ -958,6 +961,7 @@ impl Game {
             runs_completed: 0,
             contacts_started: 0,
             contact_damage_taken: 0.0,
+            reputation: reputation::Reputation::load(),
         }
     }
 
@@ -2255,6 +2259,7 @@ impl Game {
         if self.runs_completed > 0 {
             status = format!("{status} · runs {}", self.runs_completed);
         }
+        status = format!("{status} · {}", reputation::label(self.reputation.score));
         if self.stuck_hint {
             status = format!("{status} · stuck? press R");
         }
@@ -2318,6 +2323,7 @@ impl Game {
             return;
         }
         self.hull = 0.0;
+        self.reputation.add(reputation::HULL_BREACH, "hull breached");
         self.hull_breach_until =
             Some(time::Instant::now() + time::Duration::from_secs_f32(HULL_BREACH_LIMP_SECS));
         let line = RADIO_HULL_BREACH[0];
@@ -2650,6 +2656,8 @@ impl Game {
             );
         }
         self.runs_completed = self.runs_completed.saturating_add(1);
+        self.reputation
+            .add(reputation::RUN_COMPLETE, "heroes run complete");
         log::info!(
             "Ridge cache complete — runs completed: {}",
             self.runs_completed
@@ -2825,10 +2833,13 @@ impl Game {
                 "Solid ram ({closing:.1} m/s ≥ {VANDAL_RAM_EARLY_CLEAR:.0}) — early-clear Threat (hull chip {:.0})",
                 HULL_SOLID_RAM_CHIP,
             );
+            self.reputation
+                .add(reputation::VANDAL_RAMMED, "solid ram on a vandal");
             self.clear_vandal_threat();
             return;
         }
 
+        self.reputation.add(reputation::VANDAL_RAMMED, "rammed a vandal");
         // Normal ram: tiny hull chip (you're the aggressor).
         self.chip_hull(HULL_RAM_CHIP, "player ram (aggressor, light chip)");
         // Chip remaining threat time by aging the phase start clock.
