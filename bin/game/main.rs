@@ -16,6 +16,7 @@ mod beacon;
 mod chase;
 mod contact;
 mod navigation;
+mod raider;
 mod recovery;
 mod reputation;
 mod snow;
@@ -238,6 +239,14 @@ const VANDAL_STUN_SECS: f32 = 2.5;
 const VANDAL_STUN_SPEED_FACTOR: f32 = 0.15;
 /// Brief title-flash duration after a vandal bump (camera-shake proxy).
 const VANDAL_BUMP_TITLE_FLASH_SECS: f32 = 0.9;
+
+/// Raider rig rides this high over the ground (its light marker).
+const RAIDER_HEIGHT: f32 = 1.0;
+/// Acid-green raider running lights (not red chase, cyan depot or violet ridge).
+const RAIDER_COLOR: [f32; 3] = [0.6, 1.0, 0.12];
+const RAIDER_LIGHT_RANGE: f32 = 20.0;
+/// Route-cost budget for one raider flee leg (a fresh one when it runs out).
+const RAIDER_FLEE_COST: f32 = 55.0;
 
 /// Ash-Runner hull integrity (car-as-character scrap pressure). Full plate.
 const HULL_MAX: f32 = 100.0;
@@ -616,6 +625,20 @@ pub struct Game {
     contact_damage_taken: f32,
     /// Persistent heroes-vs-vandals score (file natively, localStorage on web).
     reputation: reputation::Reputation,
+    /// Raider ambush on the scrap haul to the ridge (see raider.rs).
+    raider: raider::Raider,
+    raider_pos: nalgebra::Vector3<f32>,
+    raider_vel: nalgebra::Vector3<f32>,
+    /// Climbable flee route (ground points) and the next point on it.
+    raider_route: Vec<nalgebra::Vector3<f32>>,
+    raider_route_next: usize,
+    raider_replanned_at: f32,
+    /// A spike hit the raider; consumed on the next raider tick.
+    raider_spiked: bool,
+    /// Ridge leg resumed after taking the scrap back.
+    scrap_recovered: bool,
+    /// Depot leg re-assigned after a raider escaped with the scrap.
+    scrap_lost: bool,
 }
 
 #[derive(Default)]
@@ -962,6 +985,15 @@ impl Game {
             contacts_started: 0,
             contact_damage_taken: 0.0,
             reputation: reputation::Reputation::load(),
+            raider: raider::Raider::default(),
+            raider_pos: nalgebra::Vector3::zeros(),
+            raider_vel: nalgebra::Vector3::zeros(),
+            raider_route: Vec::new(),
+            raider_route_next: 0,
+            raider_replanned_at: f32::NEG_INFINITY,
+            raider_spiked: false,
+            scrap_recovered: false,
+            scrap_lost: false,
         }
     }
 
@@ -1403,6 +1435,8 @@ impl Game {
                 inst.transform = self.physics.get_transform(w.rigid_body);
             }
         }
+        // Raider runs on sim time so slow frames cannot outpace the car.
+        self.update_raider();
         // Sync debug-snow render instances and recycle settled particles.
         self.snow.update(&mut self.physics);
         if let Some(recorder) = self.recorder.as_mut() {
@@ -1530,7 +1564,9 @@ impl Game {
     }
 
     fn active_beacon(&self) -> Option<nalgebra::Vector3<f32>> {
-        if self.ridge_cache_phase == RidgeCachePhase::Active {
+        if self.raider.has_scrap() {
+            Some(self.raider_pos)
+        } else if self.ridge_cache_phase == RidgeCachePhase::Active {
             Some(self.ridge_beacon_pos)
         } else if self.scrap_run_phase == ScrapRunPhase::Active {
             Some(self.scrap_beacon_pos)
@@ -2099,6 +2135,24 @@ impl Game {
             });
         }
 
+        // Raider rig: acid-green running lights, hot strobe while charging.
+        if self.raider.visible() {
+            let t = self.physics.last_time();
+            let (hz, base) = if self.raider.phase == raider::Phase::Charging {
+                (9.0, 34.0)
+            } else {
+                (5.0, 24.0)
+            };
+            let p = self.raider_pos;
+            lights.push(LocalLight {
+                position: [p.x, p.y, p.z],
+                color: RAIDER_COLOR,
+                intensity: base * (0.6 + 0.4 * (t * hz).sin()),
+                range: RAIDER_LIGHT_RANGE,
+                kind: LocalLightKind::Omnidirectional,
+            });
+        }
+
         // Chassis alarm fill while chased — reads as scrap-fire pressure.
         if self.contact_phase == ContactPhase::Threat {
             let alarm = car_pos + up * 2.0 - forward * 1.5;
@@ -2172,6 +2226,18 @@ impl Game {
         }
     }
 
+    fn straight_guidance(&self, target: nalgebra::Vector3<f32>) -> navigation::Guidance {
+        let pose = self.car.chassis_instance.transform;
+        navigation::guidance(
+            self.terrain_body.shape,
+            self.terrain_body.major_radius,
+            pose.translation.vector,
+            pose.rotation * car_forward_local(),
+            self.world_up(pose.translation.vector),
+            target,
+        )
+    }
+
     /// Steering readout toward `goal`: bearing to the next waypoint of the
     /// climbable route plus the route distance left; straight without one.
     fn beacon_guidance(&mut self, goal: nalgebra::Vector3<f32>) -> navigation::Guidance {
@@ -2215,14 +2281,26 @@ impl Game {
         }
         // Ridge Active wins over scrap Complete / spike-ready so second-leg status stays clear.
         let guidance = match self.active_beacon() {
+            Some(_) if self.raider.visible() => String::new(),
             Some(goal) => self.beacon_guidance(goal).to_string(),
             None => String::new(),
         };
+        let raider = self.straight_guidance(self.raider_pos);
         let mut status = match self.ridge_cache_phase {
+            _ if self.raider.has_scrap() => format!("raider took the scrap · {raider}"),
+            _ if self.raider.phase == raider::Phase::Ambush => {
+                format!("⚠ RAIDER on your tail — guard the scrap · {raider}")
+            }
+            RidgeCachePhase::Active if self.scrap_recovered => {
+                format!("scrap recovered — climb the stash · {guidance}")
+            }
             RidgeCachePhase::Active => format!(
                 "ridge cache — climb the stash · {guidance}",
             ),
             RidgeCachePhase::Complete | RidgeCachePhase::Idle => match self.scrap_run_phase {
+                ScrapRunPhase::Active if self.scrap_lost => {
+                    format!("scrap lost — back to the depot · {guidance}")
+                }
                 ScrapRunPhase::Active => format!(
                     "scrap run — find the depot · {guidance}",
                 ),
@@ -2384,6 +2462,218 @@ impl Game {
                 self.refresh_window_title();
             }
         }
+    }
+
+    /// Raider marker `RAIDER_HEIGHT` over the terrain under `p`.
+    fn raider_ground(&self, p: nalgebra::Vector3<f32>) -> nalgebra::Vector3<f32> {
+        match self.physics.terrain_surface_point(&self.terrain_body, p.into()) {
+            Some(g) => {
+                let g: nalgebra::Vector3<f32> = g.into();
+                g + self.world_up(g) * RAIDER_HEIGHT
+            }
+            None => p,
+        }
+    }
+
+    /// Climbable route away from Ash-Runner for the raider to run along.
+    fn plan_raider_flight(&mut self) {
+        let car = self.physics.get_transform(self.car.rigid_body).translation.vector;
+        self.raider_replanned_at = self.physics.last_time();
+        self.raider_route_next = 0;
+        self.raider_route = beacon::route_away(
+            &self.physics,
+            &self.terrain_body,
+            self.raider_pos.into(),
+            car.into(),
+            RAIDER_FLEE_COST,
+        )
+        .map(|p| {
+            log::info!("Raider flees: {}", p.describe());
+            p.route.into_iter().map(Into::into).collect()
+        })
+        .unwrap_or_default();
+    }
+
+    /// Move the raider for one physics step and let it decide (raider.rs).
+    fn update_raider(&mut self) {
+        if !self.raider.in_play() {
+            return;
+        }
+        let dt = PHYSICS_DT.as_secs_f32();
+        let now = self.physics.last_time();
+        let car = self.physics.get_transform(self.car.rigid_body).translation.vector;
+        let before = self.raider_pos;
+        let step = self.raider.speed(now) * dt;
+        match self.raider.phase {
+            raider::Phase::Ambush | raider::Phase::Charging => {
+                // Straight at the car, hugging the ground; stop short of it.
+                let to = car - before;
+                let d = to.norm();
+                if d > 1e-3 {
+                    let pos = before + to * (step.min((d - 1.5).max(0.0)) / d);
+                    self.raider_pos = self.raider_ground(pos);
+                }
+            }
+            raider::Phase::Fleeing => {
+                let (mut pos, mut left) = (before, step);
+                while left > 0.0 && self.raider_route_next < self.raider_route.len() {
+                    let ground = self.raider_route[self.raider_route_next];
+                    let target = ground + self.world_up(ground) * RAIDER_HEIGHT;
+                    let d = (target - pos).norm();
+                    if d <= left {
+                        pos = target;
+                        left -= d;
+                        self.raider_route_next += 1;
+                    } else {
+                        pos += (target - pos) * (left / d);
+                        left = 0.0;
+                    }
+                }
+                self.raider_pos = self.raider_ground(pos);
+                // Out of route with the hero hanging back: keep running.
+                if self.raider_route_next >= self.raider_route.len()
+                    && (car - self.raider_pos).norm() > 2.0 * raider::TURN_RANGE
+                    && now - self.raider_replanned_at > 3.0
+                {
+                    self.plan_raider_flight();
+                }
+            }
+            _ => {}
+        }
+        self.raider_vel = (self.raider_pos - before) / dt;
+        let lv = self.physics.body_linvel(self.car.rigid_body);
+        let car_vel = nalgebra::Vector3::new(lv.x, lv.y, lv.z);
+        let to = self.raider_pos - car;
+        let distance = to.norm();
+        let closing = if distance > 1e-3 {
+            (car_vel - self.raider_vel).dot(&(to / distance))
+        } else {
+            0.0
+        };
+        let senses = raider::Senses {
+            now,
+            distance,
+            closing,
+            spiked: std::mem::take(&mut self.raider_spiked),
+        };
+        if let Some(event) = self.raider.decide(&senses) {
+            self.on_raider_event(event, closing);
+        }
+    }
+
+    fn on_raider_event(&mut self, event: raider::Event, closing: f32) {
+        use raider::Event as E;
+        let radio = |lines: &[&'static str]| log::info!("[wasteland radio] {}", radio_line(lines));
+        let car_pose = self.physics.get_transform(self.car.rigid_body);
+        let car = car_pose.translation.vector;
+        match event {
+            E::Ambush => {
+                let forward = car_pose.rotation * car_forward_local();
+                let right = car_pose.rotation * nalgebra::Vector3::new(0.0, 0.0, 1.0);
+                let spawn = beacon::surface_position(
+                    &self.physics,
+                    &self.terrain_body,
+                    car.into(),
+                    forward.into(),
+                    right.into(),
+                    -raider::SPAWN_BEHIND,
+                    0.0,
+                )
+                .map_or(car - forward * raider::SPAWN_BEHIND, Into::into);
+                self.raider_pos = self.raider_ground(spawn);
+                self.raider_vel = nalgebra::Vector3::zeros();
+                for line in raider::RADIO_AMBUSH {
+                    log::info!("[wasteland radio] {line}");
+                }
+                log::info!(
+                    "Raider ambush: closing from {:.0} m behind — meet it nose-first (≥{:.0} m/s) to drive it off",
+                    (self.raider_pos - car).norm(),
+                    raider::RAM_CLOSING_MIN
+                );
+            }
+            E::Stole => {
+                radio(raider::RADIO_STOLE);
+                log::info!(
+                    "Raider stole the scrap (closing {closing:.1} m/s < {:.0}) — ram it or spike it (F ≤{SPIKE_RANGE:.0} m)",
+                    raider::RAM_CLOSING_MIN
+                );
+                self.scrap_recovered = false;
+                for wheel in &self.car.wheels {
+                    self.physics
+                        .set_joint_motor_velocity(wheel.joint, 0.0, IDLE_BRAKE_FACTOR * 0.55);
+                }
+                self.plan_raider_flight();
+            }
+            E::DrivenOff => {
+                radio(raider::RADIO_DRIVEN_OFF);
+                log::info!("Raider driven off nose-first ({closing:.1} m/s) — scrap kept");
+                self.reputation
+                    .add(reputation::VANDAL_RAMMED, "rammed the raider off the haul");
+            }
+            E::Turned => {
+                radio(raider::RADIO_TURNED);
+                log::info!("Raider turns and charges");
+            }
+            E::Sideswiped => {
+                radio(raider::RADIO_SIDESWIPE);
+                log::info!("Raider sideswipe (closing {closing:.1} m/s) — it runs again");
+                self.chip_hull(raider::SIDESWIPE_HULL_CHIP, "raider sideswipe");
+                self.plan_raider_flight();
+            }
+            E::Recovered { spiked } => {
+                radio(raider::RADIO_RECOVERED);
+                log::info!(
+                    "Scrap recovered from the raider by {} — ridge leg resumes",
+                    if spiked {
+                        "spike".to_string()
+                    } else {
+                        format!("ram ({closing:.1} m/s)")
+                    }
+                );
+                if !spiked {
+                    self.reputation.add(reputation::VANDAL_RAMMED, "rammed the raider");
+                }
+                self.reputation
+                    .add(reputation::SCRAP_RECOVERED, "scrap recovered from a raider");
+                self.scrap_recovered = true;
+                let route = beacon::route_toward(
+                    &self.physics,
+                    &self.terrain_body,
+                    car.into(),
+                    self.ridge_beacon_pos.into(),
+                )
+                .map(|p| p.route)
+                .unwrap_or_default();
+                self.set_beacon_route(&route);
+            }
+            E::Escaped => {
+                radio(raider::RADIO_ESCAPED);
+                log::info!("Raider escaped with the scrap — run soft-fails back to the depot");
+                self.reputation
+                    .add(reputation::SCRAP_LOST, "raider escaped with the scrap");
+                self.ridge_cache_phase = RidgeCachePhase::Idle;
+                self.ridge_cache_started = None;
+                self.scrap_recovered = false;
+                self.scrap_lost = true;
+                self.scrap_run_phase = ScrapRunPhase::Active;
+                self.scrap_run_started = Some(time::Instant::now());
+                let route = beacon::route_toward(
+                    &self.physics,
+                    &self.terrain_body,
+                    car.into(),
+                    self.scrap_beacon_pos.into(),
+                )
+                .map(|p| p.route)
+                .unwrap_or_default();
+                self.set_beacon_route(&route);
+            }
+            E::LostTrail => radio(raider::RADIO_LOST_TRAIL),
+        }
+        if !self.raider.in_play() {
+            // Raid over: give the road a breather before the next vandal contact.
+            self.contact_quiet_elapsed = time::Duration::ZERO;
+        }
+        self.refresh_window_title();
     }
 
     /// Trip the wasteland contact beat: radio chatter, threat phase, chase proxy.
@@ -2565,6 +2855,13 @@ impl Game {
             "Scrap-forged spike charges {before} → {} (max {SPIKE_MAX_CHARGES}) — press F in chase ≤{SPIKE_RANGE:.0}m",
             self.spike_charges,
         );
+        // Hauling scrap now: a raider ambushes the ridge leg.
+        self.scrap_lost = false;
+        self.raider.arm(self.physics.last_time());
+        log::info!(
+            "Hauling scrap to the ridge — raider ambush in {:.0}s (sim)",
+            raider::AMBUSH_DELAY_SECS
+        );
         // Open the road for another chase so the spike can be spent in combat.
         self.contact_phase = ContactPhase::Quiet;
         self.contact_quiet_elapsed = time::Duration::ZERO;
@@ -2655,6 +2952,8 @@ impl Game {
                 RIDGE_BOOST_SECS,
             );
         }
+        self.raider.cancel();
+        self.scrap_recovered = false;
         self.runs_completed = self.runs_completed.saturating_add(1);
         self.reputation
             .add(reputation::RUN_COMPLETE, "heroes run complete");
@@ -2667,7 +2966,8 @@ impl Game {
 
     /// Advance ridge-cache proximity while the violet beacon is active.
     fn update_ridge_cache(&mut self) {
-        if self.ridge_cache_phase != RidgeCachePhase::Active {
+        // No claim with a raider on your tail or holding the scrap.
+        if self.ridge_cache_phase != RidgeCachePhase::Active || self.raider.visible() {
             return;
         }
         let car_pos = self.car.chassis_instance.transform.translation.vector;
@@ -2699,6 +2999,8 @@ impl Game {
             }
         }
         match self.contact_phase {
+            // One hostile at a time: the contact timer holds while a raider is armed or out.
+            ContactPhase::Quiet if self.raider.in_play() => {}
             ContactPhase::Quiet => {
                 self.contact_quiet_elapsed += elapsed;
                 let car_pos = self.car.chassis_instance.transform.translation.vector;
@@ -2895,8 +3197,16 @@ impl Game {
             log::info!("Key F ignored — no scrap-forged spike charge (deliver scrap at depot)");
             return;
         }
-        let chase_ok = self.vandal_chase_active && self.contact_phase == ContactPhase::Threat;
         let car_pos = self.car.chassis_instance.transform.translation.vector;
+        let raider_dist = (self.raider_pos - car_pos).norm();
+        if self.raider.has_scrap() && raider_dist <= SPIKE_RANGE {
+            self.spike_charges -= 1;
+            self.raider_spiked = true;
+            log::info!("[wasteland radio] {}", radio_line(RADIO_SPIKE_FIRE));
+            log::info!("Scrap-forged spike hit the raider at {raider_dist:.0} m");
+            return;
+        }
+        let chase_ok = self.vandal_chase_active && self.contact_phase == ContactPhase::Threat;
         let dist = (self.contact_marker_pos - car_pos).norm();
         let in_range = chase_ok && dist <= SPIKE_RANGE;
         if !in_range {
@@ -3265,6 +3575,15 @@ impl Drop for Game {
 
 /// Pick `n` distinct canned radio lines, rotated by wall-clock seconds so
 /// restarts hear a slightly different pair without any RNG dependency.
+/// One line from `lines`, rotated by wall-clock seconds like the rest of the radio.
+fn radio_line(lines: &[&'static str]) -> &'static str {
+    let tick = time::SystemTime::now()
+        .duration_since(time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as usize)
+        .unwrap_or(0);
+    lines[tick % lines.len()]
+}
+
 fn pick_radio_chatter(n: usize) -> Vec<&'static str> {
     let n = n.min(RADIO_CHATTER.len()).max(1);
     let tick = time::SystemTime::now()

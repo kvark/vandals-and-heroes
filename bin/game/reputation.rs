@@ -6,8 +6,12 @@
 
 /// Ridge cache claimed: a full heroes run.
 pub const RUN_COMPLETE: i32 = 3;
+/// Scrap taken back from a raider.
+pub const SCRAP_RECOVERED: i32 = 2;
 /// A scrap-hit ram on a vandal (chase proxy or raider).
 pub const VANDAL_RAMMED: i32 = 1;
+/// A raider got away with the scrap.
+pub const SCRAP_LOST: i32 = -3;
 /// Ash-Runner's hull was breached.
 pub const HULL_BREACH: i32 = -2;
 
