@@ -560,6 +560,10 @@ pub struct Game {
     autopilot: Option<Autopilot>,
     /// Climbable route (ground points) to the active beacon.
     beacon_route: Vec<nalgebra::Vector3<f32>>,
+    /// Nearest `beacon_route` point reached so far (HUD and autopilot).
+    route_progress: usize,
+    /// Sim time of the last off-route re-plan (throttles the search).
+    route_replanned_at: f32,
     /// Debug snow: tiny rapier balls falling from the outer shell. Their
     /// landing pattern shows where the *physics* surface sits, exposing any
     /// mismatch with the visual heightmap.
@@ -614,8 +618,6 @@ pub struct Game {
 struct Autopilot {
     /// The contact-marker route has been planned.
     contact_routed: bool,
-    /// Index of the nearest `beacon_route` point reached so far.
-    progress: usize,
     /// Reversing out of a wedge until this sim time.
     reverse_until: Option<f32>,
     reverse_right: bool,
@@ -639,6 +641,13 @@ fn autopilot_requested() -> bool {
         std::env::var_os("VH_AUTOPILOT").is_some()
     }
 }
+
+/// HUD/autopilot steer at the first route point at least this far ahead.
+const ROUTE_LOOKAHEAD: f32 = 3.0;
+/// Further than this from the route counts as having left it.
+const ROUTE_REPLAN_OFF: f32 = 12.0;
+/// Minimum sim seconds between off-route re-plans (each is a grid search).
+const ROUTE_REPLAN_SECS: f32 = 4.0;
 
 /// Fixed physics timestep, matching rapier's default `IntegrationParameters::dt`
 /// (1/60 s). Don't change one without changing the other.
@@ -921,6 +930,8 @@ impl Game {
             stuck_hint: false,
             autopilot: autopilot_requested().then(Autopilot::default),
             beacon_route: Vec::new(),
+            route_progress: 0,
+            route_replanned_at: f32::NEG_INFINITY,
             snow,
             contact_phase: ContactPhase::Quiet,
             contact_quiet_elapsed: time::Duration::ZERO,
@@ -1523,10 +1534,50 @@ impl Game {
 
     fn set_beacon_route(&mut self, route: &[rapier3d::math::Vec3]) {
         self.beacon_route = route.iter().map(|&p| p.into()).collect();
+        self.route_progress = 0;
         if let Some(pilot) = self.autopilot.as_mut() {
-            pilot.progress = 0;
             pilot.back_out_progress = 0;
         }
+    }
+
+    /// Next waypoint on the active beacon's climbable route (the one the
+    /// autopilot follows) and the route distance left. A car that strays
+    /// far from the route gets a fresh one, at most every few seconds.
+    fn follow_beacon_route(&mut self, goal: nalgebra::Vector3<f32>) -> navigation::RouteFix {
+        let position = self.physics.get_transform(self.car.rigid_body).translation.vector;
+        let fix = navigation::follow_route(
+            &self.beacon_route,
+            self.route_progress,
+            position,
+            goal,
+            ROUTE_LOOKAHEAD,
+        );
+        let now = self.physics.last_time();
+        if fix.off_route > ROUTE_REPLAN_OFF
+            && now - self.route_replanned_at > ROUTE_REPLAN_SECS
+            && self.active_beacon().is_some()
+        {
+            self.route_replanned_at = now;
+            if let Some(placement) =
+                beacon::route_toward(&self.physics, &self.terrain_body, position.into(), goal.into())
+            {
+                log::info!(
+                    "Off route by {:.0} m — re-planned: {}",
+                    fix.off_route,
+                    placement.describe()
+                );
+                self.set_beacon_route(&placement.route);
+                return navigation::follow_route(
+                    &self.beacon_route,
+                    0,
+                    position,
+                    goal,
+                    ROUTE_LOOKAHEAD,
+                );
+            }
+        }
+        self.route_progress = fix.progress;
+        fix
     }
 
     /// Debug only: hold throttle along the active beacon's climbable route
@@ -1557,24 +1608,20 @@ impl Game {
             .unwrap_or_default();
             self.set_beacon_route(&route);
         }
+        if let Some(pilot) = self.autopilot.as_mut() {
+            pilot.contact_routed = true;
+        }
+        let goal = beacon
+            .or(self.beacon_route.last().copied())
+            .unwrap_or(self.contact_marker_pos);
+        let route_len = self.beacon_route.len();
+        // Same waypoint the HUD shows: the first route point ≥ 3 m ahead.
+        let fix = self.follow_beacon_route(goal);
+        let target = fix.target;
+        let progress = self.route_progress;
         let Some(pilot) = self.autopilot.as_mut() else {
             return;
         };
-        pilot.contact_routed = true;
-        let route = &self.beacon_route;
-        let goal = beacon.or(route.last().copied()).unwrap_or(self.contact_marker_pos);
-        // Advance to the nearest route point a little way ahead, then aim
-        // at the first one at least 3 m off.
-        let off = |i: usize| (route[i] - position).norm();
-        let window = pilot.progress..route.len().min(pilot.progress + 8);
-        if let Some(nearest) = window.min_by(|&a, &b| off(a).total_cmp(&off(b))) {
-            pilot.progress = nearest;
-        }
-        let target = route[pilot.progress.min(route.len())..]
-            .iter()
-            .find(|p| (*p - position).norm() >= 3.0)
-            .copied()
-            .unwrap_or(goal);
         let guidance = navigation::guidance(
             self.terrain_body.shape,
             self.terrain_body.major_radius,
@@ -1587,8 +1634,8 @@ impl Game {
         if (now / 5.0).floor() != ((now - PHYSICS_DT.as_secs_f32()) / 5.0).floor() {
             log::info!(
                 "Autopilot t={now:.0}s waypoint {guidance} ({}/{}), goal {:.0} m, speed {speed:.1} m/s, R presses {}",
-                pilot.progress,
-                route.len(),
+                progress,
+                route_len,
                 (goal - position).norm(),
                 pilot.r_presses
             );
@@ -1610,7 +1657,7 @@ impl Game {
         // also count < 1.5 m of progress in 5 s while driving as stuck.
         let (since, anchor) = *pilot.anchor.get_or_insert((now, position));
         let mut stuck = self.stuck_hint;
-        if pilot.progress > pilot.back_out_progress + 1 {
+        if progress > pilot.back_out_progress + 1 {
             pilot.back_outs = 0;
         }
         if !drive || (position - anchor).norm() > 1.5 {
@@ -1628,7 +1675,7 @@ impl Game {
             self.stuck = recovery::StuckDetector::default();
             if pilot.back_outs < 3 {
                 pilot.back_outs += 1;
-                pilot.back_out_progress = pilot.progress;
+                pilot.back_out_progress = progress;
                 // Reversing with the wheels turned away swings the nose
                 // toward the waypoint.
                 pilot.reverse_right = bearing < 0.0;
@@ -2118,6 +2165,26 @@ impl Game {
         }
     }
 
+    /// Steering readout toward `goal`: bearing to the next waypoint of the
+    /// climbable route plus the route distance left; straight without one.
+    fn beacon_guidance(&mut self, goal: nalgebra::Vector3<f32>) -> navigation::Guidance {
+        let pose = self.car.chassis_instance.transform;
+        let routed = !self.beacon_route.is_empty();
+        let fix = self.follow_beacon_route(goal);
+        let mut guidance = navigation::guidance(
+            self.terrain_body.shape,
+            self.terrain_body.major_radius,
+            pose.translation.vector,
+            pose.rotation * car_forward_local(),
+            self.world_up(pose.translation.vector),
+            if routed { fix.target } else { goal },
+        );
+        if routed {
+            guidance.distance = fix.remaining;
+        }
+        guidance
+    }
+
     /// Refresh the title and web HUD with callsign + hull + mission status.
     fn refresh_window_title(&mut self) {
         self.last_title_refresh = time::Instant::now();
@@ -2140,26 +2207,17 @@ impl Game {
             }
         }
         // Ridge Active wins over scrap Complete / spike-ready so second-leg status stays clear.
-        let guidance = |target| {
-            let pose = self.car.chassis_instance.transform;
-            navigation::guidance(
-                self.terrain_body.shape,
-                self.terrain_body.major_radius,
-                pose.translation.vector,
-                pose.rotation * car_forward_local(),
-                self.world_up(pose.translation.vector),
-                target,
-            )
+        let guidance = match self.active_beacon() {
+            Some(goal) => self.beacon_guidance(goal).to_string(),
+            None => String::new(),
         };
         let mut status = match self.ridge_cache_phase {
             RidgeCachePhase::Active => format!(
-                "ridge cache — climb the stash · {}",
-                guidance(self.ridge_beacon_pos),
+                "ridge cache — climb the stash · {guidance}",
             ),
             RidgeCachePhase::Complete | RidgeCachePhase::Idle => match self.scrap_run_phase {
                 ScrapRunPhase::Active => format!(
-                    "scrap run — find the depot · {}",
-                    guidance(self.scrap_beacon_pos),
+                    "scrap run — find the depot · {guidance}",
                 ),
                 ScrapRunPhase::Complete => "scrap delivered".to_string(),
                 ScrapRunPhase::Idle => match self.contact_phase {
