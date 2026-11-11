@@ -34,7 +34,7 @@ pub const FLEE_SPEED: f32 = 2.2;
 /// Hero this close (after the head start): the raider turns and charges,
 /// so a hero who keeps on its tail gets a joust instead of a long crawl.
 pub const TURN_RANGE: f32 = 24.0;
-pub const CHARGE_SPEED: f32 = 6.0;
+pub const CHARGE_SPEED: f32 = 7.5;
 /// A charge that misses for this long turns back into running.
 pub const CHARGE_SECS: f32 = 5.0;
 /// No second steal / sideswipe within this long of the last contact.
@@ -294,8 +294,8 @@ mod tests {
     fn a_parked_hero_never_counts_as_ramming() {
         assert!(AMBUSH_SPEED < RAM_CLOSING_MIN);
         assert!(CHARGE_SPEED < RAM_CLOSING_MIN);
-        // ...but driving into it at Ash-Runner's ~3 m/s cruise does.
-        assert!(CHARGE_SPEED + 3.0 >= RAM_CLOSING_MIN);
+        // ...but driving into it at even 1 m/s does.
+        assert!(CHARGE_SPEED + 1.0 >= RAM_CLOSING_MIN);
         assert!(FLEE_SPEED < 3.0);
         assert_eq!(RAM_CLOSING_MIN, crate::VANDAL_RAM_CLOSING_MIN);
     }
@@ -329,7 +329,7 @@ mod tests {
             Some(Event::Turned)
         );
         assert_eq!(r.speed(15.0), CHARGE_SPEED);
-        // Hero at 3 m/s into a 6 m/s charge: 9 m/s closing.
+        // Hero at 3 m/s into a 7.5 m/s charge: 10.5 m/s closing.
         assert_eq!(
             r.decide(&senses(15.0, 4.0, 9.0)),
             Some(Event::Recovered { spiked: false })

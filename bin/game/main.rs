@@ -1706,8 +1706,7 @@ impl Game {
             fix.target
         };
         // Meet a charging raider at full tilt so the ram clears the threshold.
-        self.input.turbo =
-            chasing && self.raider.phase == raider::Phase::Charging && raider_dist < 12.0;
+        self.input.turbo = chasing && self.raider.phase == raider::Phase::Charging;
         let progress = self.route_progress;
         let Some(pilot) = self.autopilot.as_mut() else {
             return;
@@ -1774,7 +1773,8 @@ impl Game {
         {
             pilot.turned_at = Some(now);
             pilot.reverse_right = bearing < 0.0;
-            pilot.reverse_until = Some(now + 1.2);
+            // Longer reverse the further round the waypoint is (K-turn).
+            pilot.reverse_until = Some(now + 1.2 + 1.3 * (bearing.abs() - 60.0) / 120.0);
             log::info!("Autopilot three-point turn (bearing {bearing:.0}°)");
             return;
         }
