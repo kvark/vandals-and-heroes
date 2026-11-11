@@ -14,6 +14,7 @@ use web_time as time;
 mod assets;
 mod beacon;
 mod chase;
+mod contact;
 mod navigation;
 mod recovery;
 mod snow;
@@ -234,8 +235,6 @@ const VANDAL_RAM_TIMER_CHIP_SECS: f32 = 3.0;
 const VANDAL_STUN_SECS: f32 = 2.5;
 /// Chase speed multiplier while stunned.
 const VANDAL_STUN_SPEED_FACTOR: f32 = 0.15;
-/// Cooldown between ram / bump events (avoids radio spam).
-const VANDAL_HIT_COOLDOWN_SECS: f32 = 2.5;
 /// Brief title-flash duration after a vandal bump (camera-shake proxy).
 const VANDAL_BUMP_TITLE_FLASH_SECS: f32 = 0.9;
 
@@ -243,8 +242,6 @@ const VANDAL_BUMP_TITLE_FLASH_SECS: f32 = 0.9;
 const HULL_MAX: f32 = 100.0;
 /// At or below this: radio warning + extra motor derate; title shows CRITICAL.
 const HULL_CRITICAL: f32 = 30.0;
-/// Hull chipped when the chasing vandal bumps the player (soft bumps hurt).
-const HULL_BUMP_CHIP: f32 = 12.0;
 /// Hull chipped on a normal player→vandal ram (aggressor; mostly shrugs it off).
 const HULL_RAM_CHIP: f32 = 2.0;
 /// Solid early-clear rams chip nothing — you're punching through.
@@ -612,6 +609,10 @@ pub struct Game {
     ridge_cache_started: Option<time::Instant>,
     /// Simple wasteland runs completed (ridge-cache claims); shown in title.
     runs_completed: u32,
+    /// Vandal contacts tripped this session (the first one is softer).
+    contacts_started: u32,
+    /// Hull the current contact's bumps have taken.
+    contact_damage_taken: f32,
 }
 
 #[derive(Default)]
@@ -955,6 +956,8 @@ impl Game {
             ridge_beacon_pos: nalgebra::Vector3::zeros(),
             ridge_cache_started: None,
             runs_completed: 0,
+            contacts_started: 0,
+            contact_damage_taken: 0.0,
         }
     }
 
@@ -2393,6 +2396,8 @@ impl Game {
             self.ridge_cache_started = None;
         }
         self.contact_phase = ContactPhase::Threat;
+        self.contacts_started += 1;
+        self.contact_damage_taken = 0.0;
         self.threat_started = Some(time::Instant::now());
         self.last_scrap_tick = Some(time::Instant::now());
         self.spawn_vandal_chase();
@@ -2780,7 +2785,7 @@ impl Game {
 
         let on_cooldown = self
             .last_vandal_hit
-            .map(|t| (now - t).as_secs_f32() < VANDAL_HIT_COOLDOWN_SECS)
+            .map(|t| (now - t).as_secs_f32() < contact::hit_cooldown(self.contacts_started))
             .unwrap_or(false);
         if on_cooldown {
             return;
@@ -2865,7 +2870,10 @@ impl Game {
         let line = RADIO_BUMPED[tick % RADIO_BUMPED.len()];
         log::info!("[wasteland radio] {line}");
         log::info!("Vandal bump — brake pulse + title flash + hull chip");
-        self.chip_hull(HULL_BUMP_CHIP, "vandal bump");
+        // Bump damage and cooldown live in contact.rs (first contact is softer).
+        let chip = contact::bump_damage(self.contacts_started, self.contact_damage_taken);
+        self.contact_damage_taken += chip;
+        self.chip_hull(chip, "vandal bump");
         self.refresh_window_title();
     }
 
