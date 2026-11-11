@@ -35,6 +35,9 @@ pub const FLEE_SPEED: f32 = 2.2;
 /// so a hero who keeps on its tail gets a joust instead of a long crawl.
 pub const TURN_RANGE: f32 = 24.0;
 pub const CHARGE_SPEED: f32 = 7.5;
+/// Holed up with the hero still this close: it comes back to finish the
+/// job (a hero further off makes it run on; see `main.rs`).
+pub const RETURN_RANGE: f32 = 45.0;
 /// A charge that misses for this long turns back into running.
 pub const CHARGE_SECS: f32 = 5.0;
 /// No second steal / sideswipe within this long of the last contact.
@@ -92,6 +95,8 @@ pub struct Senses {
     pub closing: f32,
     /// A spike hit the raider this tick (range checked by the caller).
     pub spiked: bool,
+    /// At the end of its flee route (holed up in a hideout).
+    pub holed_up: bool,
 }
 
 pub struct Raider {
@@ -215,7 +220,8 @@ impl Raider {
                         None
                     }
                     Phase::Fleeing
-                        if s.distance <= TURN_RANGE
+                        if (s.distance <= TURN_RANGE
+                            || (s.holed_up && s.distance <= RETURN_RANGE))
                             && s.now - self.last_contact >= HEAD_START_SECS =>
                     {
                         self.enter(Phase::Charging, s.now);
@@ -261,6 +267,7 @@ mod tests {
             distance,
             closing,
             spiked: false,
+            holed_up: false,
         }
     }
 
@@ -350,6 +357,19 @@ mod tests {
         let missed = 5.0 + HEAD_START_SECS + CHARGE_SECS;
         assert_eq!(r.decide(&senses(missed, 20.0, 0.0)), None);
         assert_eq!(r.phase, Phase::Fleeing);
+    }
+
+    #[test]
+    fn a_holed_up_raider_comes_back_for_a_nearby_hero_only() {
+        let mut r = holding(0.0);
+        let t = HEAD_START_SECS + 1.0;
+        let hideout = |distance| Senses {
+            holed_up: true,
+            ..senses(t, distance, 0.0)
+        };
+        assert_eq!(r.decide(&senses(t, 40.0, 0.0)), None);
+        assert_eq!(r.decide(&hideout(RETURN_RANGE + 1.0)), None);
+        assert_eq!(r.decide(&hideout(RETURN_RANGE)), Some(Event::Turned));
     }
 
     #[test]
