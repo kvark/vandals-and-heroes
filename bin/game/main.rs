@@ -654,6 +654,8 @@ struct Autopilot {
     back_outs: u32,
     back_out_progress: usize,
     r_presses: u32,
+    /// Sim time the chase route to a scrap-holding raider was last planned.
+    raider_routed_at: Option<f32>,
 }
 
 fn autopilot_requested() -> bool {
@@ -669,6 +671,8 @@ fn autopilot_requested() -> bool {
     }
 }
 
+/// Autopilot steers straight at a scrap-holding raider inside this range.
+const AUTOPILOT_RAIDER_DIRECT: f32 = 18.0;
 /// HUD/autopilot steer at the first route point at least this far ahead.
 const ROUTE_LOOKAHEAD: f32 = 3.0;
 /// Further than this from the route counts as having left it.
@@ -1654,13 +1658,44 @@ impl Game {
         if let Some(pilot) = self.autopilot.as_mut() {
             pilot.contact_routed = true;
         }
+        // A raider holding the scrap: chase it over climbable ground
+        // (re-planned as it moves), then steer straight into it up close.
+        let chasing = self.raider.has_scrap();
+        let raider_dist = (self.raider_pos - position).norm();
+        if chasing && raider_dist > AUTOPILOT_RAIDER_DIRECT {
+            let due = self
+                .autopilot
+                .as_ref()
+                .is_some_and(|p| p.raider_routed_at.is_none_or(|t| now - t > 2.5));
+            if due {
+                let route = beacon::route_toward(
+                    &self.physics,
+                    &self.terrain_body,
+                    position.into(),
+                    self.raider_pos.into(),
+                )
+                .map(|p| p.route)
+                .unwrap_or_default();
+                self.set_beacon_route(&route);
+                if let Some(pilot) = self.autopilot.as_mut() {
+                    pilot.raider_routed_at = Some(now);
+                }
+            }
+        }
         let goal = beacon
             .or(self.beacon_route.last().copied())
             .unwrap_or(self.contact_marker_pos);
         let route_len = self.beacon_route.len();
         // Same waypoint the HUD shows: the first route point ≥ 3 m ahead.
         let fix = self.follow_beacon_route(goal);
-        let target = fix.target;
+        let target = if chasing && raider_dist <= AUTOPILOT_RAIDER_DIRECT {
+            self.raider_pos
+        } else {
+            fix.target
+        };
+        // Meet a charging raider at full tilt so the ram clears the threshold.
+        self.input.turbo =
+            chasing && self.raider.phase == raider::Phase::Charging && raider_dist < 12.0;
         let progress = self.route_progress;
         let Some(pilot) = self.autopilot.as_mut() else {
             return;
@@ -1676,11 +1711,16 @@ impl Game {
         let bearing = guidance.bearing_degrees.unwrap_or(0.0);
         if (now / 5.0).floor() != ((now - PHYSICS_DT.as_secs_f32()) / 5.0).floor() {
             log::info!(
-                "Autopilot t={now:.0}s waypoint {guidance} ({}/{}), goal {:.0} m, speed {speed:.1} m/s, R presses {}",
+                "Autopilot t={now:.0}s waypoint {guidance} ({}/{}), goal {:.0} m, speed {speed:.1} m/s, R presses {}{}",
                 progress,
                 route_len,
                 (goal - position).norm(),
-                pilot.r_presses
+                pilot.r_presses,
+                if self.raider.visible() {
+                    format!(", raider {:?} {raider_dist:.0} m", self.raider.phase)
+                } else {
+                    String::new()
+                }
             );
         }
         if let Some(until) = pilot.reverse_until {
