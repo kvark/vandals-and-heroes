@@ -1707,6 +1707,18 @@ impl Game {
         };
         // Meet a charging raider at full tilt so the ram clears the threshold.
         self.input.turbo = chasing && self.raider.phase == raider::Phase::Charging;
+        // Pinned and unable to meet the charge at ram speed: spend the
+        // depot spike instead (what a player would do).
+        if chasing
+            && self.raider.phase == raider::Phase::Charging
+            && raider_dist < 12.0
+            && speed < 1.0
+            && self.spike_charges > 0
+            && !self.raider_spiked
+        {
+            log::info!("Autopilot can't build ram speed ({speed:.1} m/s) — firing the spike (F)");
+            self.try_fire_scrap_spike();
+        }
         let progress = self.route_progress;
         let Some(pilot) = self.autopilot.as_mut() else {
             return;
@@ -2649,6 +2661,7 @@ impl Game {
             distance,
             closing,
             spiked: std::mem::take(&mut self.raider_spiked),
+            holed_up: self.raider_route_next >= self.raider_route.len(),
         };
         if let Some(event) = self.raider.decide(&senses) {
             self.on_raider_event(event, closing);
