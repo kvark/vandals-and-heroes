@@ -31,11 +31,12 @@ pub const HEAD_START_SECS: f32 = 4.0;
 pub const DASH_SPEED: f32 = 6.0;
 /// ...then crawls under the scrap load, slower than Ash-Runner (~3 m/s).
 pub const FLEE_SPEED: f32 = 2.2;
-/// Hero this close (after the head start): the raider turns and charges.
-pub const TURN_RANGE: f32 = 14.0;
+/// Hero this close (after the head start): the raider turns and charges,
+/// so a hero who keeps on its tail gets a joust instead of a long crawl.
+pub const TURN_RANGE: f32 = 24.0;
 pub const CHARGE_SPEED: f32 = 6.0;
 /// A charge that misses for this long turns back into running.
-pub const CHARGE_SECS: f32 = 3.5;
+pub const CHARGE_SECS: f32 = 5.0;
 /// No second steal / sideswipe within this long of the last contact.
 pub const CONTACT_COOLDOWN_SECS: f32 = 3.0;
 /// Further than this from the hero for `ESCAPE_SECS`: the raider escapes.
