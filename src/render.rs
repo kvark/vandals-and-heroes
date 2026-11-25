@@ -141,11 +141,12 @@ struct CylParams {
     /// Output gamma exponent — see shaders/common.wgsl. 1.0 on sRGB
     /// surfaces, 1/2.2 on linear (WebGL2) ones.
     gamma: f32,
-    _pad: u32,
+    /// `Look` discriminant, matching LOOK_* in shaders/common.wgsl.
+    look: u32,
 }
 
 impl CylParams {
-    fn new(config: &crate::MapConfig, gamma: f32) -> Self {
+    fn new(config: &crate::MapConfig, gamma: f32, look: Look) -> Self {
         Self {
             radius_start: config.radius.start,
             radius_end: config.radius.end,
@@ -158,7 +159,7 @@ impl CylParams {
             },
             major_radius: config.length / std::f32::consts::TAU,
             gamma,
-            _pad: 0,
+            look: look as u32,
         }
     }
 }
@@ -256,6 +257,35 @@ struct MainGlobalData {
     g_shadow_sampler: gpu::Sampler,
     g_environment: gpu::TextureView,
     g_env_sampler: gpu::Sampler,
+}
+
+/// Art direction of the frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Look {
+    /// Original soft env-map lighting and cloud-dome sky.
+    Classic = 0,
+    /// Ink-and-paint: two-band toon ramp, world palette, pastel sky and an
+    /// outline/haze post pass.
+    #[default]
+    Sable = 1,
+}
+
+impl Look {
+    /// `VH_LOOK=classic` brings back the original shading natively.
+    fn from_env() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var("VH_LOOK").is_ok_and(|v| v == "classic") {
+            return Self::Classic;
+        }
+        Self::default()
+    }
+}
+
+#[derive(blade_macros::ShaderData)]
+struct OutlineData {
+    g_camera: CameraParams,
+    g_cyl: CylParams,
+    g_depth: gpu::TextureView,
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -444,6 +474,7 @@ pub struct Render {
     surface_format: gpu::TextureFormat,
     /// See `CameraParams::gamma`.
     gamma: f32,
+    look: Look,
     depth_texture: super::Texture,
     shadow_texture: super::Texture,
     terrain_sampler: gpu::Sampler,
@@ -453,6 +484,7 @@ pub struct Render {
     terrain_mesh_pipeline: gpu::RenderPipeline,
     model_draw_pipeline: gpu::RenderPipeline,
     shadow_model_pipeline: gpu::RenderPipeline,
+    outline_pipeline: gpu::RenderPipeline,
     model_sampler: gpu::Sampler,
     dummy: DummyResources,
     command_encoder: gpu::CommandEncoder,
@@ -507,6 +539,7 @@ impl Render {
                 "terrain-mesh" => include_str!("../shaders/terrain-mesh.wgsl"),
                 "model-draw" => include_str!("../shaders/model-draw.wgsl"),
                 "shadow" => include_str!("../shaders/shadow.wgsl"),
+                "outline" => include_str!("../shaders/outline.wgsl"),
                 other => panic!("unknown shader {other}"),
             }
             .to_string()
@@ -523,6 +556,8 @@ impl Render {
         let terrain_shader = load_shader("terrain-mesh");
         let model_shader = load_shader("model-draw");
         let shadow_shader = load_shader("shadow");
+        let outline_shader = load_shader("outline");
+        let outline_layout = <OutlineData as gpu::ShaderData>::layout();
         let main_global_layout = <MainGlobalData as gpu::ShaderData>::layout();
         let terrain_layout = <TerrainMeshData as gpu::ShaderData>::layout();
         let model_layout = <ModelData as gpu::ShaderData>::layout();
@@ -537,7 +572,7 @@ impl Render {
             "depth",
             DEPTH_FORMAT,
             extent,
-            gpu::TextureUsage::TARGET,
+            gpu::TextureUsage::TARGET | gpu::TextureUsage::RESOURCE,
         );
 
         let mut shadow_texture = super::Texture::default();
@@ -556,6 +591,7 @@ impl Render {
                 _ => 1.0 / 2.2,
             },
             surface_format: surface_info.format,
+            look: Look::from_env(),
             depth_texture,
             shadow_texture,
             terrain_sampler: gpu_context.create_sampler(gpu::SamplerDesc {
@@ -673,6 +709,21 @@ impl Render {
                 }],
                 multisample_state: Default::default(),
             }),
+            outline_pipeline: gpu_context.create_render_pipeline(gpu::RenderPipelineDesc {
+                name: "outline",
+                data_layouts: &[&outline_layout],
+                vertex: outline_shader.at("vs_outline"),
+                vertex_fetches: &[],
+                primitive: gpu::PrimitiveState::default(),
+                depth_stencil: None,
+                fragment: Some(outline_shader.at("fs_outline")),
+                color_targets: &[gpu::ColorTargetState {
+                    format: surface_info.format,
+                    blend: Some(gpu::BlendState::ALPHA_BLENDING),
+                    write_mask: gpu::ColorWrites::COLOR,
+                }],
+                multisample_state: Default::default(),
+            }),
             model_sampler: gpu_context.create_sampler(gpu::SamplerDesc {
                 name: "model",
                 address_modes: [gpu::AddressMode::ClampToEdge; 3],
@@ -715,8 +766,18 @@ impl Render {
         self.gpu_context
             .destroy_render_pipeline(&mut self.shadow_model_pipeline);
         self.gpu_context
+            .destroy_render_pipeline(&mut self.outline_pipeline);
+        self.gpu_context
             .destroy_command_encoder(&mut self.command_encoder);
         self.gpu_context.destroy_surface(&mut self.gpu_surface);
+    }
+
+    pub fn look(&self) -> Look {
+        self.look
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        self.look = look;
     }
 
     pub fn context(&self) -> &gpu::Context {
@@ -739,7 +800,7 @@ impl Render {
             "depth",
             DEPTH_FORMAT,
             extent,
-            gpu::TextureUsage::TARGET,
+            gpu::TextureUsage::TARGET | gpu::TextureUsage::RESOURCE,
         );
     }
 
@@ -814,7 +875,7 @@ impl Render {
             half_plane,
             clip: [camera.clip.start, camera.clip.end],
         };
-        let cyl_params = CylParams::new(&terrain.config, self.gamma);
+        let cyl_params = CylParams::new(&terrain.config, self.gamma, self.look);
         // Fall back to the white dummy texture so the env-modulated lighting still
         // shows the albedo when no environment map is configured.
         let env_view = terrain
@@ -995,6 +1056,33 @@ impl Render {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // ===== Ink outline + haze over the finished colour =====
+        if self.look == Look::Sable {
+            if let mut pass = self.command_encoder.render(
+                "outline",
+                gpu::RenderTargetSet {
+                    colors: &[gpu::RenderTarget {
+                        view: target_view,
+                        init_op: gpu::InitOp::Load,
+                        finish_op: gpu::FinishOp::Store,
+                    }],
+                    depth_stencil: None,
+                },
+            ) {
+                if let mut pen = pass.with(&self.outline_pipeline) {
+                    pen.bind(
+                        0,
+                        &OutlineData {
+                            g_camera: camera_params,
+                            g_cyl: cyl_params,
+                            g_depth: self.depth_texture.view(),
+                        },
+                    );
+                    pen.draw(0, 3, 0, 1);
                 }
             }
         }

@@ -55,7 +55,8 @@ struct CylParams {
     // g_cyl is fragment-only in every draw pipeline and vertex-only in the
     // shadow pipeline, so it is safe in each.
     gamma: f32,
-    _pad0: u32,
+    // LOOK_CLASSIC / LOOK_SABLE; see the "Sable look" section below.
+    look: u32,
 }
 var<uniform> g_cyl: CylParams;
 
@@ -209,4 +210,57 @@ fn shade_local_lights(params: LocalLightsParams, world_pos: vec3f, normal: vec3f
         sum = sum + shade_one_local_light(params.lights[i], world_pos, normal);
     }
     return sum;
+}
+
+// ===== Sable look =====
+// Flat colour, a hard two-band light ramp and a fixed tilted sun, so the
+// low-poly planet reads as deliberate ink-and-paint. LOOK_CLASSIC keeps the
+// original soft env-map shading for comparison.
+const LOOK_CLASSIC: u32 = 0u;
+const LOOK_SABLE: u32 = 1u;
+// Shadow band: darker and slightly cooler than the lit band.
+const TOON_SHADE: vec3f = vec3f(0.42, 0.40, 0.52);
+const TOON_EDGE: f32 = 0.25;
+
+// Palette constants are authored as sRGB; shading happens in linear space.
+fn srgb(c: vec3f) -> vec3f {
+    return pow(c, vec3f(2.2));
+}
+
+// Tangent "along the world" direction: the cylinder axis, the torus
+// centreline, or east on the sphere. Tilts the sun so slopes facing it
+// split cleanly from slopes facing away.
+fn world_forward(p: vec3f) -> vec3f {
+    if (g_cyl.world_shape == SHAPE_CYLINDER) {
+        return vec3f(0.0, 0.0, 1.0);
+    }
+    let t = vec3f(-p.y, p.x, 0.0);
+    return t / max(length(t), 1e-6);
+}
+
+fn sun_dir(p: vec3f) -> vec3f {
+    let up = world_up(p);
+    let fwd = normalize(world_forward(p) - up * dot(world_forward(p), up));
+    return normalize(up + 0.8 * fwd + 0.45 * cross(up, fwd));
+}
+
+// 1 in the lit band, 0 in the shadow band. The radial cast shadow and AO
+// fold into the same band instead of a soft gradient.
+fn toon_lit(p: vec3f, normal: vec3f, occlusion: f32) -> f32 {
+    let n_dot_l = dot(normal, sun_dir(p));
+    return hard_step(TOON_EDGE, n_dot_l) * hard_step(0.5, occlusion);
+}
+
+// A step antialiased over one pixel, however slowly `x` varies.
+fn hard_step(edge: f32, x: f32) -> f32 {
+    return clamp((x - edge) / max(fwidth(x), 1e-4) + 0.5, 0.0, 1.0);
+}
+
+fn toon_shade(albedo: vec3f, lit: f32) -> vec3f {
+    return albedo * mix(TOON_SHADE, vec3f(1.0), lit);
+}
+
+// Local lights (headlights, beacons) step into flat pools of light.
+fn toon_band(light: vec3f) -> vec3f {
+    return floor(light * 3.0 + 0.5) / 3.0;
 }
