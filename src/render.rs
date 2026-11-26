@@ -338,7 +338,7 @@ impl DummyResources {
         // Push the CPU-side contents to the GL buffer object — a no-op on
         // Vulkan/Metal, required on the WebGL2 backend where mapped memory
         // is a CPU mirror.
-        context.sync_buffer(stage, gpu::BufferTarget::Data);
+        context.sync_buffer(stage.into(), stage.size(), gpu::BufferTarget::Data);
         let mut transfer = encoder.transfer("dummy init");
         transfer.copy_buffer_to_texture(
             stage.at(0),

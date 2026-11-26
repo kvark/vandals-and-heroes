@@ -232,15 +232,22 @@ impl<'a> Loader<'a> {
                     size: vertex_size as u64,
                     memory: gpu::Memory::Device,
                 });
-                self.context
-                    .sync_buffer(vertex_buffer, gpu::BufferTarget::Data);
+                self.context.sync_buffer(
+                    vertex_buffer.into(),
+                    vertex_buffer.size(),
+                    gpu::BufferTarget::Data,
+                );
                 let index_buffer = geometry.index_type.map(|ty| {
                     let buffer = self.context.create_buffer(gpu::BufferDesc {
                         name: &format!("{}/index", geometry.name),
                         size: index_size as u64,
                         memory: gpu::Memory::Device,
                     });
-                    self.context.sync_buffer(buffer, gpu::BufferTarget::Index);
+                    self.context.sync_buffer(
+                        buffer.into(),
+                        buffer.size(),
+                        gpu::BufferTarget::Index,
+                    );
                     (buffer, ty)
                 });
 
@@ -266,8 +273,11 @@ impl<'a> Loader<'a> {
                     assert_ne!(vertex.normal, 0);
                     vertex.tex_coords = desc.tex_coords.into();
                 }
-                self.context
-                    .sync_buffer(stage_buffer, gpu::BufferTarget::Data);
+                self.context.sync_buffer(
+                    stage_buffer.into(),
+                    stage_buffer.size(),
+                    gpu::BufferTarget::Data,
+                );
                 transfer.copy_buffer_to_buffer(
                     stage_buffer.into(),
                     vertex_buffer.into(),
@@ -289,8 +299,11 @@ impl<'a> Loader<'a> {
                     {
                         *id = is;
                     }
-                    self.context
-                        .sync_buffer(stage_index, gpu::BufferTarget::Index);
+                    self.context.sync_buffer(
+                        stage_index.into(),
+                        stage_index.size(),
+                        gpu::BufferTarget::Index,
+                    );
                     transfer.copy_buffer_to_buffer(
                         stage_index.into(),
                         index_buffer.into(),
@@ -343,7 +356,7 @@ impl<'a> Loader<'a> {
             let parts_mut = slice::from_raw_parts_mut(stage_buffer.data(), buf.len());
             std::ptr::copy(buf.as_ptr(), parts_mut.as_mut_ptr(), buf.len());
         }
-        self.context.sync_buffer(stage_buffer, gpu::BufferTarget::Data);
+        self.context.sync_buffer(stage_buffer.into(), stage_buffer.size(), gpu::BufferTarget::Data);
 
         let mut texture = Texture::default();
         texture.init_2d(
@@ -401,7 +414,7 @@ impl<'a> Loader<'a> {
         unsafe {
             ptr::copy_nonoverlapping(rgba.as_ptr(), stage_buffer.data(), rgba.len());
         }
-        self.context.sync_buffer(stage_buffer, gpu::BufferTarget::Data);
+        self.context.sync_buffer(stage_buffer.into(), stage_buffer.size(), gpu::BufferTarget::Data);
 
         let mut texture = Texture::default();
         texture.init_2d(
@@ -448,15 +461,21 @@ impl<'a> Loader<'a> {
                     size: vertex_bytes.len() as u64,
                     memory: gpu::Memory::Device,
                 });
-                self.context
-                    .sync_buffer(vertex_buffer, gpu::BufferTarget::Data);
+                self.context.sync_buffer(
+                    vertex_buffer.into(),
+                    vertex_buffer.size(),
+                    gpu::BufferTarget::Data,
+                );
                 let index_buffer = self.context.create_buffer(gpu::BufferDesc {
                     name: &format!("{name}/index"),
                     size: index_bytes.len() as u64,
                     memory: gpu::Memory::Device,
                 });
-                self.context
-                    .sync_buffer(index_buffer, gpu::BufferTarget::Index);
+                self.context.sync_buffer(
+                    index_buffer.into(),
+                    index_buffer.size(),
+                    gpu::BufferTarget::Index,
+                );
                 let stage_buffer = self.context.create_buffer(gpu::BufferDesc {
                     name: &name,
                     size: vertex_bytes.len() as u64,
@@ -481,10 +500,16 @@ impl<'a> Loader<'a> {
                         index_bytes.len(),
                     );
                 }
-                self.context
-                    .sync_buffer(stage_buffer, gpu::BufferTarget::Data);
-                self.context
-                    .sync_buffer(stage_index, gpu::BufferTarget::Index);
+                self.context.sync_buffer(
+                    stage_buffer.into(),
+                    stage_buffer.size(),
+                    gpu::BufferTarget::Data,
+                );
+                self.context.sync_buffer(
+                    stage_index.into(),
+                    stage_index.size(),
+                    gpu::BufferTarget::Index,
+                );
                 let mut transfer = self.encoder.transfer("load terrain chunk");
                 transfer.copy_buffer_to_buffer(
                     stage_buffer.into(),
