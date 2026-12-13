@@ -16,6 +16,7 @@ mod landmark;
 mod chase;
 mod navigation;
 mod recovery;
+mod smooth;
 mod snow;
 mod vehicle;
 
@@ -88,6 +89,17 @@ pub struct Object {
     /// so the push always launches *away* from the surface the cabin is
     /// resting on.
     pub chassis_top_y: f32,
+    /// Physics pose one tick ago; rendering interpolates from it to the live pose.
+    pub prev_chassis: nalgebra::Isometry3<f32>,
+    pub prev_wheels: Vec<nalgebra::Isometry3<f32>>,
+    /// Interpolated hull pose without the jolt: what the chase camera follows.
+    pub camera_pose: nalgebra::Isometry3<f32>,
+    /// Everything the car draws this frame: hull, wheels and suspension struts.
+    pub drawn: Vec<ModelInstance>,
+    /// Shock housing and rod meshes.
+    strut_models: [Arc<vandals_and_heroes::Model>; 2],
+    /// Damped rocking of the hull after impacts.
+    pub jolt: smooth::Jolt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,6 +506,8 @@ pub struct Game {
     snow: snow::Snow,
     /// Visual-only embers and exhaust smoke.
     ambient: ambient::Ambient,
+    /// Camera shake from impacts.
+    shake: smooth::Shake,
     /// Quiet / Threat / Cleared contact mission hook (vandals spotted).
     contact_phase: ContactPhase,
     /// Accumulated wall-clock time spent in Driving while Quiet (auto-contact).
@@ -874,6 +888,7 @@ impl Game {
             vandal_clock: time::Instant::now(),
             snow,
             ambient,
+            shake: smooth::Shake::default(),
             contact_phase: ContactPhase::Quiet,
             contact_quiet_elapsed: time::Duration::ZERO,
             threat_started: None,
@@ -1215,9 +1230,24 @@ impl Game {
             })
             .collect();
 
+        let strut_models = [
+            Arc::new(loader.load_model(&vehicle::strut_housing_model())),
+            Arc::new(loader.load_model(&vehicle::strut_rod_model())),
+        ];
+        let start_pose = chassis_instance.transform;
+        let start_wheels = wheel_instances
+            .iter()
+            .map(|w| w.as_ref().map_or(nalgebra::Isometry3::identity(), |i| i.transform))
+            .collect();
         Object {
             chassis_instance,
             wheel_instances,
+            prev_chassis: start_pose,
+            prev_wheels: start_wheels,
+            camera_pose: start_pose,
+            drawn: Vec::new(),
+            strut_models,
+            jolt: smooth::Jolt::default(),
             wheel_template_anchor: nalgebra::Vector3::zeros(),
             rigid_body: chassis,
             wheels,
@@ -1337,7 +1367,16 @@ impl Game {
             self.drive_autopilot();
         }
         self.apply_driving_input();
+        self.car.prev_chassis = self.car.chassis_instance.transform;
+        for (prev, inst) in self.car.prev_wheels.iter_mut().zip(&self.car.wheel_instances) {
+            if let Some(inst) = inst {
+                *prev = inst.transform;
+            }
+        }
+        let v_before = self.physics.body_linvel(self.car.rigid_body);
         self.physics.step();
+        let v_after = self.physics.body_linvel(self.car.rigid_body);
+        self.register_impact(v_after - v_before);
         self.car.chassis_instance.transform = self.physics.get_transform(self.car.rigid_body);
         // Per-physics-wheel transform sync so the procedural cylinder meshes
         // visibly spin (AngZ) and turn (AngY) with their rigid bodies.
@@ -2025,8 +2064,82 @@ impl Game {
         lights
     }
 
+    /// Hard landing or ram: shake the camera, rock the hull on its springs and
+    /// throw sparks. Purely visual.
+    fn register_impact(&mut self, delta_v: rapier3d::math::Vec3) {
+        let strength = smooth::impact_strength(delta_v.length());
+        if strength <= 0.0 {
+            return;
+        }
+        let pose = self.car.chassis_instance.transform;
+        let local = pose.rotation.inverse() * nalgebra::Vector3::new(delta_v.x, delta_v.y, delta_v.z);
+        // Pitch about the axle (Z) from fore/aft hits, roll about the hull's
+        // long axis (X) from side hits.
+        self.car
+            .jolt
+            .kick(nalgebra::Vector3::new(-local.z * 2.0, 0.0, local.x * 2.0 + local.y));
+        self.shake.kick(strength);
+        let at = pose.translation.vector;
+        let up = self.world_up(at);
+        self.ambient.burst(at, up, strength);
+    }
+
+    /// Interpolate the car between its last two physics ticks and refresh the
+    /// instances drawn this frame, including the suspension struts.
+    fn update_render_poses(&mut self, dt: f32) {
+        let alpha = if self.mode == Mode::Driving {
+            smooth::step_fraction(self.physics_accumulator, PHYSICS_DT)
+        } else {
+            1.0
+        };
+        self.car.jolt.update(dt);
+        self.shake.update(dt);
+        let hull = smooth::blend_pose(
+            &self.car.prev_chassis,
+            &self.car.chassis_instance.transform,
+            alpha,
+        );
+        self.car.camera_pose = hull;
+        let mut body = hull;
+        body.rotation = hull.rotation * self.car.jolt.rotation();
+        let mut drawn = std::mem::take(&mut self.car.drawn);
+        drawn.clear();
+        let chassis = &self.car.chassis_instance;
+        drawn.push(ModelInstance {
+            model: chassis.model.clone(),
+            transform: body,
+            geometry_filter: chassis.geometry_filter.clone(),
+            casts_shadow: chassis.casts_shadow,
+        });
+        for (wi, wheel) in self.car.wheels.iter().enumerate() {
+            let Some(Some(inst)) = self.car.wheel_instances.get(wi) else {
+                continue;
+            };
+            let pose = smooth::blend_pose(&self.car.prev_wheels[wi], &inst.transform, alpha);
+            drawn.push(ModelInstance {
+                model: inst.model.clone(),
+                transform: pose,
+                geometry_filter: None,
+                casts_shadow: inst.casts_shadow,
+            });
+            // Shock from just inside the hull wall down to the hub.
+            let a = wheel.anchor_local;
+            let mount = (body * nalgebra::Point3::new(a.x, a.y + 0.155, a.z * 0.625)).coords;
+            let strut = smooth::strut(mount, pose.translation.vector);
+            for (model, transform) in self.car.strut_models.iter().zip([strut.housing, strut.rod]) {
+                drawn.push(ModelInstance {
+                    model: model.clone(),
+                    transform,
+                    geometry_filter: None,
+                    casts_shadow: false,
+                });
+            }
+        }
+        self.car.drawn = drawn;
+    }
+
     fn follow_camera(&mut self, dt: time::Duration) {
-        let xform = &self.car.chassis_instance.transform;
+        let xform = &self.car.camera_pose;
         let car_pos = xform.translation.vector;
         // "Up" is radially outward from the world's gravity anchor. Gravity
         // points the opposite way (see Physics::update_gravity), so this
@@ -3040,6 +3153,7 @@ impl Game {
             if self.physics_accumulator >= PHYSICS_DT * MAX_PHYSICS_STEPS_PER_REDRAW {
                 self.physics_accumulator = time::Duration::ZERO;
             }
+            self.update_render_poses(elapsed.as_secs_f32());
             self.follow_camera(elapsed);
             let xform = self.car.chassis_instance.transform;
             let stacks = [-0.2f32, 0.2].map(|z| {
@@ -3051,6 +3165,7 @@ impl Game {
         } else {
             // No physics ticks while paused; also stop accumulating time.
             self.physics_accumulator = time::Duration::ZERO;
+            self.update_render_poses(0.0);
         }
 
         // Navigation changes as the car moves/turns, independently of mission
@@ -3072,8 +3187,7 @@ impl Game {
                     + self.snow.instances.len()
                     + self.ambient.instances.len(),
             );
-        model_instances.push(&self.car.chassis_instance);
-        model_instances.extend(self.car.wheel_instances.iter().filter_map(|o| o.as_ref()));
+        model_instances.extend(self.car.drawn.iter());
         model_instances.extend(self.snow.instances.iter());
         model_instances.extend(self.ambient.instances.iter());
         if self.scrap_run_phase == ScrapRunPhase::Active {
@@ -3086,8 +3200,12 @@ impl Game {
             model_instances.push(&self.vandal_instance);
         }
         let lights = self.build_local_lights();
+        let (sx, sy) = self.shake.offset();
+        let shake = self.camera.rot * nalgebra::Vector3::new(sx, -sy, 0.0);
+        self.camera.pos += shake;
         self.render
             .draw(&self.camera, &self.terrain, &model_instances, &lights);
+        self.camera.pos -= shake;
 
         time::Duration::from_millis(16)
     }
@@ -3234,6 +3352,9 @@ impl Drop for Game {
         self.vandal_instance.model.free(self.render.context());
         self.snow.free(self.render.context());
         self.ambient.free(self.render.context());
+        for model in &self.car.strut_models {
+            model.free(self.render.context());
+        }
         self.render.deinit();
     }
 }

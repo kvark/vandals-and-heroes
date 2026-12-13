@@ -161,6 +161,21 @@ impl Ambient {
         self.rebuild_instances();
     }
 
+    /// A spray of fast sparks at an impact.
+    pub fn burst(&mut self, at: Vector3<f32>, up: Vector3<f32>, strength: f32) {
+        let count = (6.0 + 22.0 * strength.clamp(0.0, 1.0)) as usize;
+        let start = (rand(&mut self.rng) * EMBER_COUNT as f32) as usize;
+        for k in 0..count {
+            let p = &mut self.embers[(start + k) % EMBER_COUNT];
+            let rng = &mut self.rng;
+            p.pos = at + up * 0.1;
+            let side = tangent(up, rand(rng) * std::f32::consts::TAU);
+            p.vel = up * (1.0 + rand(rng) * 2.5) + side * (0.8 + rand(rng) * 2.2);
+            p.age = 0.0;
+            p.life = 0.5 + rand(rng) * 0.6;
+        }
+    }
+
     fn rebuild_instances(&mut self) {
         self.instances.clear();
         if self.ember_models.is_empty() || self.smoke_models.is_empty() {
