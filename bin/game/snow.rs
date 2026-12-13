@@ -345,6 +345,7 @@ fn snowflake_mesh_desc(radius: f32) -> ModelDesc {
             base_color_factor: [1.0, 1.0, 1.0, 1.0],
             normal_scale: 0.0,
             transparent: false,
+            base_color_image: None,
         },
     ];
     let geometry = GeometryDesc {

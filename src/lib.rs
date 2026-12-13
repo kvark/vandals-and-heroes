@@ -30,7 +30,7 @@ pub use camera::Camera;
 use config::Map as MapConfig;
 pub use loader::Loader;
 pub use model::{
-    Geometry, GeometryDesc, Material, MaterialDesc, Model, ModelDesc, ModelInstance, VertexDesc,
+    Geometry, GeometryDesc, ImageDesc, Material, MaterialDesc, Model, ModelDesc, ModelInstance, VertexDesc,
 };
 pub use physics::{Kinematics, Physics, PhysicsBodyHandle, TerrainBody};
 pub use recorder::{ObjectSnapshot, Recorder, Snapshot};
