@@ -23,15 +23,14 @@ pub fn encode(score: i32) -> String {
     format!("{HEADER}\nrep {score}\n")
 }
 
-/// Accepts what [`encode`] writes, tolerating blank lines and a bare number.
+/// Accepts what [`encode`] writes, tolerating blank lines. The first
+/// non-blank line must be the v1 header; anything else is ignored.
 pub fn decode(text: &str) -> Option<i32> {
-    text.lines().map(str::trim).find_map(|line| {
-        line.strip_prefix("rep ")
-            .unwrap_or(line)
-            .trim()
-            .parse()
-            .ok()
-    })
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines.next()? != HEADER {
+        return None;
+    }
+    lines.find_map(|line| line.strip_prefix("rep ")?.trim().parse().ok())
 }
 
 /// Status line label, always signed: `rep +4`, `rep -2`, `rep +0`.
@@ -72,7 +71,15 @@ pub fn save_file(path: &std::path::Path, score: i32) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, encode(score))
+    // Write beside the target, then rename over it, so a crash mid-write
+    // never leaves a truncated file.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, encode(score))?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 pub struct Reputation {
@@ -148,8 +155,10 @@ mod tests {
         for score in [0, 7, -5, i32::MAX, i32::MIN] {
             assert_eq!(decode(&encode(score)), Some(score));
         }
-        assert_eq!(decode("\n  rep  12 \n"), Some(12));
-        assert_eq!(decode("-3"), Some(-3));
+        assert_eq!(decode("\n  vandals-and-heroes reputation v1\n\n  rep  12 \n"), Some(12));
+        assert_eq!(decode("\n  rep  12 \n"), None);
+        assert_eq!(decode("-3"), None);
+        assert_eq!(decode("vandals-and-heroes reputation v2\nrep 4\n"), None);
         assert_eq!(decode(""), None);
         assert_eq!(decode("vandals-and-heroes reputation v1\nrep lots\n"), None);
     }
@@ -199,6 +208,7 @@ mod tests {
         assert_eq!(load_file(&file), Some(5));
         save_file(&file, -1).unwrap();
         assert_eq!(load_file(&file), Some(-1));
+        assert!(!file.with_file_name("reputation.txt.tmp").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
