@@ -19,8 +19,6 @@ var<uniform> g_camera: CameraParams;
 var g_depth: texture_2d<f32>;
 
 const INK: vec3f = vec3f(0.10, 0.07, 0.12);
-// sRGB, matches the horizon colour of sable_sky.
-const HAZE: vec3f = vec3f(0.98, 0.92, 0.78);
 
 @vertex
 fn vs_outline(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
@@ -58,9 +56,12 @@ fn fs_outline(@builtin(position) frag: vec4f) -> @location(0) vec4f {
     let ink = edge * (1.0 - smoothstep(0.35 * far, 0.8 * far, nearest));
     // Sky pixels sit at the far plane: no haze, only the terrain's rim ink.
     let is_sky = z >= 0.999 * far;
-    let haze = select(0.45 * smoothstep(0.1 * far, 0.8 * far, z), 0.0, is_sky);
+    let lava = g_cyl.world == WORLD_LAVA;
+    let haze_amount = select(0.45, 0.75, lava);
+    let haze_start = select(0.1, 0.03, lava);
+    let haze = select(haze_amount * smoothstep(haze_start * far, 0.8 * far, z), 0.0, is_sky);
     // Composite haze, then ink, as one straight-alpha blend.
     let a = 1.0 - (1.0 - haze) * (1.0 - ink);
-    let rgb = (srgb(HAZE) * haze * (1.0 - ink) + srgb(INK) * ink) / max(a, 1e-4);
+    let rgb = (srgb(world_haze()) * haze * (1.0 - ink) + srgb(INK) * ink) / max(a, 1e-4);
     return vec4f(tone(rgb), a);
 }

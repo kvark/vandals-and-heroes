@@ -35,7 +35,7 @@ pub use model::{
 pub use physics::{Kinematics, Physics, PhysicsBodyHandle, TerrainBody};
 pub use recorder::{ObjectSnapshot, Recorder, Snapshot};
 pub use render::{
-    LocalLight, LocalLightKind, Look, MAX_LOCAL_LIGHTS, Render, TerrainVertex, Vertex,
+    LocalLight, LocalLightKind, Look, MAX_LOCAL_LIGHTS, Render, TerrainVertex, Vertex, World,
 };
 use submission::Submission;
 pub use terrain::{Terrain, TerrainChunk};

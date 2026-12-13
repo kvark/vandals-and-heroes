@@ -204,6 +204,143 @@ fn fostral_palette(albedo: vec3f, height: f32) -> vec3f {
     return srgb(pal * mix(1.0, detail, 0.5));
 }
 
+
+// ===== Lava world =====
+// V1 Vangers lava world: glowing red lakes in the pits, dark teal-flecked
+// basalt on the plains and crusted maroon ground cracked open with
+// emissive seams. Everything is procedural from world position, so the
+// material has no texture stretch on the curved planet. Colours are
+// authored in sRGB; bands are hard steps to keep the ink-and-paint feel.
+
+fn hash31(p: vec3f) -> f32 {
+    var q = fract(p * 0.1031);
+    q += dot(q, q.zyx + 31.32);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn vnoise(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = mix(
+        mix(hash31(i), hash31(i + vec3f(1.0, 0.0, 0.0)), u.x),
+        mix(hash31(i + vec3f(0.0, 1.0, 0.0)), hash31(i + vec3f(1.0, 1.0, 0.0)), u.x),
+        u.y);
+    let b = mix(
+        mix(hash31(i + vec3f(0.0, 0.0, 1.0)), hash31(i + vec3f(1.0, 0.0, 1.0)), u.x),
+        mix(hash31(i + vec3f(0.0, 1.0, 1.0)), hash31(i + vec3f(1.0, 1.0, 1.0)), u.x),
+        u.y);
+    return mix(a, b, u.z);
+}
+
+fn fbm3(p: vec3f) -> f32 {
+    return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.03 + 11.7) + 0.2 * vnoise(p * 4.11 + 23.1);
+}
+
+const LAVA_DEEP: vec3f = vec3f(0.42, 0.03, 0.03);
+const LAVA_RED: vec3f = vec3f(0.80, 0.12, 0.04);
+const LAVA_ORANGE: vec3f = vec3f(1.00, 0.42, 0.07);
+const LAVA_HOT: vec3f = vec3f(1.00, 0.80, 0.30);
+const LAVA_CRUST: vec3f = vec3f(0.20, 0.04, 0.05);
+
+// The blue-grey pit class of the height map becomes molten rock.
+fn lava_class(c: vec3f) -> f32 {
+    return smoothstep(0.0, 0.06, c.b - c.g);
+}
+
+// Molten surface colour: slow warped flow in four hard bands, dark crust
+// plates drifting on top and sparse white-hot boils.
+fn lava_flow(p: vec3f, t: f32) -> vec3f {
+    let warp = vec3f(
+        vnoise(p * 0.45 + vec3f(0.0, 0.0, t * 0.05)),
+        vnoise(p * 0.45 + vec3f(7.1, 3.3, t * 0.04)),
+        vnoise(p * 0.45 + vec3f(2.9, 9.4, -t * 0.03)));
+    let q = p * 0.55 + (warp - 0.5) * 2.6;
+    let v = fbm3(q + vec3f(t * 0.05, -t * 0.03, 0.0));
+    var col = LAVA_DEEP;
+    col = mix(col, LAVA_RED, step(0.40, v));
+    col = mix(col, LAVA_ORANGE, step(0.52, v));
+    col = mix(col, LAVA_HOT, step(0.64, v));
+    let plate = step(0.62, vnoise(p * 0.30 + (warp - 0.5) * 1.5 + vec3f(t * 0.012, 0.0, 0.0)));
+    let rim = step(0.58, vnoise(p * 0.30 + (warp - 0.5) * 1.5 + vec3f(t * 0.012, 0.0, 0.0)));
+    col = mix(col, LAVA_RED * 0.55, rim * (1.0 - plate));
+    col = mix(col, LAVA_CRUST, plate);
+    let boil = step(0.86, vnoise(p * 1.7 + vec3f(0.0, t * 0.25, 0.0)));
+    return mix(col, LAVA_HOT * 1.15, boil * (1.0 - plate));
+}
+
+// How much of a ring of height-map taps lies in lava: terrain near a lake
+// picks up its heat. Offsets are metres converted to map uv.
+fn lava_proximity(rc: RadialCoordinates, reach: f32) -> f32 {
+    let du = reach / (TAU * max(rc.radius, 1e-3));
+    var dv = reach / g_cyl.length;
+    if (g_cyl.world_shape == SHAPE_SPHERE) {
+        dv = reach / (2.0 * max(rc.radius, 1e-3));
+    }
+    let uv = terrain_uv(rc);
+    var sum = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        let a = f32(i) * (TAU / 8.0);
+        let c = pow(textureSampleLevel(
+            g_terrain, g_terrain_sampler, uv + vec2f(cos(a) * du, sin(a) * dv), 0.0).rgb,
+            vec3f(1.0 / 2.2));
+        sum = sum + lava_class(c);
+    }
+    return sum / 8.0;
+}
+
+struct LavaSurface {
+    color: vec3f,
+    glow: vec3f,
+}
+
+// Basalt plains, crusted ground, emissive seams. Returns the lit albedo and
+// the (unshaded) glow separately so the seams stay bright in shadow.
+fn lava_ground(c: vec3f, height: f32, p: vec3f, prox: f32, t: f32) -> LavaSurface {
+    let rust = smoothstep(-0.03, 0.02, c.r - c.g) * (1.0 - lava_class(c));
+    let warp = (vec3f(vnoise(p * 0.6), vnoise(p * 0.6 + 5.2), vnoise(p * 0.6 + 9.7)) - 0.5) * 1.8;
+    // Faceted basalt: warped lattice cells, each a flat tone, a few teal.
+    let cell = floor((p + warp) * 0.55);
+    let h = hash31(cell);
+    var rock = mix(vec3f(0.15, 0.14, 0.18), vec3f(0.29, 0.29, 0.34), h);
+    rock = mix(rock, vec3f(0.13, 0.30, 0.32), step(0.82, hash31(cell + 17.0)));
+    rock = mix(rock, vec3f(0.46, 0.40, 0.39), smoothstep(0.70, 0.88, height));
+    let crust = vec3f(0.36, 0.12, 0.08) * (0.75 + 0.5 * h);
+    var color = mix(rock, crust, rust);
+    // Scorched edge of every lake.
+    color = mix(color, color * vec3f(0.55, 0.40, 0.40), smoothstep(0.1, 0.6, prox));
+
+    // Seams: iso-contours of a noise field, constant pixel width.
+    let cn = vnoise(p * 0.8 + warp * 0.5);
+    let ridge = abs(cn - 0.5);
+    let region = smoothstep(0.38, 0.62, vnoise(p * 0.2 + 3.0));
+    let mask = max(0.65 * region, max(0.95 * rust, smoothstep(0.0, 0.5, prox)));
+    let wdt = (0.035 + 0.05 * prox + 0.04 * rust) * mask;
+    let fw = max(fwidth(cn), 1e-4);
+    let seam = clamp((max(wdt, 1.3 * fw * step(0.01, mask)) - ridge) / fw + 0.5, 0.0, 1.0) * step(0.02, mask);
+    let core = clamp((0.4 * wdt - ridge) / fw + 0.5, 0.0, 1.0) * seam;
+    let pulse = 0.85 + 0.15 * sin(t * 1.6 + cn * 24.0);
+    var glow = mix(LAVA_RED, LAVA_ORANGE, core) * seam * pulse;
+    glow = glow + LAVA_HOT * core * core * 0.5;
+    // Heat bleed: stepped red wash on the ground around lakes.
+    let heat = floor(prox * prox * 3.0 + 0.5) / 3.0;
+    glow = glow + LAVA_RED * heat * 0.30;
+    var s: LavaSurface;
+    s.color = color;
+    s.glow = srgb(glow);
+    return s;
+}
+
+fn lava_terrain(frag_pos: vec3f, rc: RadialCoordinates, texel: vec4f) -> vec3f {
+    let c = pow(texel.rgb, vec3f(1.0 / 2.2));
+    let t = g_cyl.time;
+    let prox = lava_proximity(rc, 3.0);
+    let ground = lava_ground(c, texel.a, frag_pos, prox, t);
+    let shaded = shade_terrain(frag_pos, rc, srgb(ground.color)) + ground.glow;
+    let molten = srgb(lava_flow(frag_pos, t));
+    return mix(shaded, molten, lava_class(c));
+}
+
 // Pastel graded sky with a crisp horizon line. The world is small enough
 // that the visible horizon dips well below the camera's eye level, so the
 // gradient is measured from that dip rather than from the tangent plane.
@@ -217,6 +354,26 @@ fn sable_sky(ray: vec3f, cam_pos: vec3f) -> vec3f {
     let horizon = vec3f(0.98, 0.92, 0.78);
     let below = vec3f(0.90, 0.82, 0.70);
     let sky = mix(horizon, zenith, smoothstep(0.0, 0.7, e));
+    return srgb(mix(below, sky, smoothstep(-0.004, 0.004, e)));
+}
+
+// Lava-world sky: smoky bands from a molten horizon up to a bruised
+// violet zenith. The band edges wander with slow noise so the smoke reads
+// as drifting layers, but each band stays a flat colour.
+fn lava_sky(ray: vec3f, cam_pos: vec3f) -> vec3f {
+    let rc = cartesian_to_radial(cam_pos);
+    let ground = 0.5 * (g_cyl.radius_start + g_cyl.radius_end) / max(rc.radius, 1e-3);
+    let dip = sqrt(max(1.0 - ground * ground, 0.0));
+    let d = normalize(ray);
+    let e = dot(d, world_up(cam_pos)) + dip;
+    let smoke = vnoise(d * 5.0 + vec3f(g_cyl.time * 0.02, 0.0, 0.0)) - 0.5;
+    let band = floor(clamp(e + 0.07 * smoke * smoothstep(0.0, 0.2, e), 0.0, 1.0) * 6.0) / 6.0;
+    let horizon = vec3f(0.97, 0.52, 0.22);
+    let mid = vec3f(0.78, 0.30, 0.34);
+    let zenith = vec3f(0.30, 0.14, 0.32);
+    var sky = mix(horizon, mid, smoothstep(0.0, 0.35, band));
+    sky = mix(sky, zenith, smoothstep(0.25, 0.9, band));
+    let below = vec3f(0.60, 0.22, 0.14);
     return srgb(mix(below, sky, smoothstep(-0.004, 0.004, e)));
 }
 
@@ -247,6 +404,9 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOutput {
 @fragment
 fn fs_sky(in: SkyOutput) -> @location(0) vec4f {
     if (g_cyl.look == LOOK_SABLE) {
+        if (g_cyl.world == WORLD_LAVA) {
+            return vec4f(tone(lava_sky(in.ray_dir, in.cam_pos)), 1.0);
+        }
         return vec4f(tone(sable_sky(in.ray_dir, in.cam_pos)), 1.0);
     }
     return vec4f(tone(sample_environment(in.ray_dir)), 1.0);
@@ -281,6 +441,9 @@ fn fs_terrain_mesh(in: VertexOutput) -> @location(0) vec4f {
     let texel = sample_map(rc);
     var albedo = texel.xyz;
     if (g_cyl.look == LOOK_SABLE) {
+        if (g_cyl.world == WORLD_LAVA) {
+            return vec4f(tone(lava_terrain(in.world_pos, rc, texel)), 1.0);
+        }
         albedo = fostral_palette(albedo, texel.a);
     }
     return vec4f(tone(shade_terrain(in.world_pos, rc, albedo)), 1.0);
