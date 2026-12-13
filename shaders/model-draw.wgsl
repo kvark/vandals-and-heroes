@@ -103,6 +103,10 @@ fn fs_model(vi: VertexOutput) -> @location(0) vec4f {
     let light = mix(MODEL_AMBIENT, 1.0, n_dot_r);
     let vis = sky_visibility(vi.world_pos);
     let local = shade_local_lights(g_lights, vi.world_pos, vi.world_normal);
+    if (g_cyl.look == LOOK_SABLE) {
+        let lit = toon_lit(vi.world_pos, normalize(vi.world_normal), vis);
+        return vec4f(tone(toon_shade(albedo.rgb, lit) + albedo.rgb * toon_band(local)), albedo.a);
+    }
     // Local lights are additive radiance on top of the env/radial term.
     return vec4f(tone(albedo.rgb * light * vis + albedo.rgb * local), albedo.a);
 }

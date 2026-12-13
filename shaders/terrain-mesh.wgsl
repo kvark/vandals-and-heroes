@@ -173,13 +173,51 @@ fn terrain_ao(frag_pos: vec3f, rc: RadialCoordinates) -> f32 {
 
 fn shade_terrain(frag_pos: vec3f, rc: RadialCoordinates, albedo: vec3f) -> vec3f {
     let normal = terrain_normal(rc);
-    let env = sample_environment(normal);
-    let light = mix(vec3f(1.0), env, ENV_TINT);
     let vis = sky_visibility(rc);
     let ao = terrain_ao(frag_pos, rc);
     let local = shade_local_lights(g_lights, frag_pos, normal);
+    if (g_cyl.look == LOOK_SABLE) {
+        let lit = toon_lit(frag_pos, normal, min(vis, ao + 0.2));
+        return toon_shade(albedo, lit) + albedo * toon_band(local);
+    }
+    let env = sample_environment(normal);
+    let light = mix(vec3f(1.0), env, ENV_TINT);
     // Keep AO on the env/radial term; local headlights/fills stay additive.
     return albedo * light * vis * ao + albedo * local;
+}
+
+// V1 Fostral ("web swamp") palette. The map's own colour classes keep the
+// level layout: blue-grey pits become swamp water, the brown band becomes
+// rust soil, and the sage ground splits by height into swamp-green plain,
+// ochre web on the raised growth and bone-pale crests. The source
+// luminance survives as a faint detail term so flat is not featureless.
+fn fostral_palette(albedo: vec3f, height: f32) -> vec3f {
+    let c = pow(albedo, vec3f(1.0 / 2.2));
+    let water = smoothstep(0.0, 0.06, c.b - c.g);
+    let rust = smoothstep(-0.03, 0.02, c.r - c.g) * (1.0 - water);
+    var ground = mix(vec3f(0.27, 0.42, 0.20), vec3f(0.45, 0.58, 0.28), smoothstep(0.40, 0.46, height));
+    ground = mix(ground, vec3f(0.76, 0.66, 0.30), smoothstep(0.66, 0.70, height));
+    ground = mix(ground, vec3f(0.88, 0.82, 0.56), smoothstep(0.82, 0.86, height));
+    var pal = mix(ground, vec3f(0.56, 0.28, 0.12), rust);
+    pal = mix(pal, vec3f(0.14, 0.36, 0.34), water);
+    let detail = clamp(dot(c, vec3f(0.3, 0.59, 0.11)) / 0.58, 0.8, 1.2);
+    return srgb(pal * mix(1.0, detail, 0.5));
+}
+
+// Pastel graded sky with a crisp horizon line. The world is small enough
+// that the visible horizon dips well below the camera's eye level, so the
+// gradient is measured from that dip rather than from the tangent plane.
+// The camera position is passed in because g_cyl is fragment-only here.
+fn sable_sky(ray: vec3f, cam_pos: vec3f) -> vec3f {
+    let rc = cartesian_to_radial(cam_pos);
+    let ground = 0.5 * (g_cyl.radius_start + g_cyl.radius_end) / max(rc.radius, 1e-3);
+    let dip = sqrt(max(1.0 - ground * ground, 0.0));
+    let e = dot(normalize(ray), world_up(cam_pos)) + dip;
+    let zenith = vec3f(0.52, 0.84, 0.80);
+    let horizon = vec3f(0.98, 0.92, 0.78);
+    let below = vec3f(0.90, 0.82, 0.70);
+    let sky = mix(horizon, zenith, smoothstep(0.0, 0.7, e));
+    return srgb(mix(below, sky, smoothstep(-0.004, 0.004, e)));
 }
 
 // ===== Sky background =====
@@ -190,6 +228,7 @@ fn shade_terrain(frag_pos: vec3f, rc: RadialCoordinates, albedo: vec3f) -> vec3f
 struct SkyOutput {
     @builtin(position) clip_pos: vec4f,
     @location(0) ray_dir: vec3f,
+    @location(1) @interpolate(flat) cam_pos: vec3f,
 }
 
 @vertex
@@ -201,11 +240,15 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOutput {
     so.clip_pos = vec4f(pos, 0.0, 1.0);
     let local_dir = vec3f(pos * g_camera.half_plane, 1.0);
     so.ray_dir = qrot(g_camera.rot, local_dir);
+    so.cam_pos = g_camera.pos;
     return so;
 }
 
 @fragment
 fn fs_sky(in: SkyOutput) -> @location(0) vec4f {
+    if (g_cyl.look == LOOK_SABLE) {
+        return vec4f(tone(sable_sky(in.ray_dir, in.cam_pos)), 1.0);
+    }
     return vec4f(tone(sample_environment(in.ray_dir)), 1.0);
 }
 
@@ -235,6 +278,10 @@ fn vs_terrain_mesh(v: TerrainVertex) -> VertexOutput {
 @fragment
 fn fs_terrain_mesh(in: VertexOutput) -> @location(0) vec4f {
     let rc = cartesian_to_radial(in.world_pos);
-    let albedo = sample_map(rc).xyz;
+    let texel = sample_map(rc);
+    var albedo = texel.xyz;
+    if (g_cyl.look == LOOK_SABLE) {
+        albedo = fostral_palette(albedo, texel.a);
+    }
     return vec4f(tone(shade_terrain(in.world_pos, rc, albedo)), 1.0);
 }
