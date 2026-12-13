@@ -2348,8 +2348,8 @@ impl Game {
     /// climbable route plus the route distance left; straight without one.
     fn beacon_guidance(&mut self, goal: nalgebra::Vector3<f32>) -> navigation::Guidance {
         let pose = self.car.chassis_instance.transform;
-        let routed = !self.beacon_route.is_empty();
         let fix = self.follow_beacon_route(goal);
+        let routed = !self.beacon_route.is_empty();
         let mut guidance = navigation::guidance(
             self.terrain_body.shape,
             self.terrain_body.major_radius,
