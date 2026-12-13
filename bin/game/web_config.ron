@@ -4,6 +4,6 @@
     map: "fostral-torus",
     car: "OxidizeMonk",
     environment: Some("Fostral"),
-    snow_area_per_particle_m2: 50.0,
+    snow_area_per_particle_m2: 0.0,
     terrain_quality: 0.75,
 )
