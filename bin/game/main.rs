@@ -14,7 +14,9 @@ mod ambient;
 mod beacon;
 mod landmark;
 mod chase;
+mod creature;
 mod navigation;
+mod props;
 mod recovery;
 mod smooth;
 mod snow;
@@ -506,6 +508,12 @@ pub struct Game {
     snow: snow::Snow,
     /// Visual-only embers and exhaust smoke.
     ambient: ambient::Ambient,
+    /// Biome props and ash crawlers (lava torus only), with the map's liquid
+    /// mask they use to stay on dry ground.
+    props: props::Props,
+    crawlers: creature::Crawlers,
+    liquid: vandals_and_heroes::LiquidMask,
+    ring: props::Ring,
     /// Camera shake from impacts.
     shake: smooth::Shake,
     /// Quiet / Threat / Cleared contact mission hook (vandals spotted).
@@ -684,7 +692,7 @@ impl Game {
 
         let mut loader = render.start_loading();
 
-        let (terrain, terrain_mesh, map_extent, height_alpha) = {
+        let (terrain, terrain_mesh, map_extent, height_alpha, liquid) = {
             log::info!("Loading map: {}", config.map);
             let map_path = path::PathBuf::from("data/maps").join(config.map);
             let mut map_config: config::Map = ron::de::from_bytes(&assets::read(
@@ -697,8 +705,8 @@ impl Game {
             // fit, the vertex buffers, and the shadow map all drop well
             // inside browser budgets, at ~12 cm/texel.
             let downsample = if cfg!(target_arch = "wasm32") { 4 } else { 1 };
-            let (texture, map_extent, height_alpha) =
-                loader.load_png_data(&assets::read(&map_path.join("map.png")), downsample);
+            let (texture, map_extent, height_alpha, liquid) =
+                loader.load_png_data_masked(&assets::read(&map_path.join("map.png")), downsample);
 
             if map_config.length == 0.0 {
                 let circumference = 2.0 * f32::consts::PI * map_config.radius.start;
@@ -734,6 +742,7 @@ impl Game {
                 mesh,
                 map_extent,
                 height_alpha,
+                liquid,
             )
         };
         // Cylinder/torus spawns keep the historical "just below the sky"
@@ -787,6 +796,25 @@ impl Game {
         );
 
         let ambient = ambient::Ambient::new(&mut loader);
+        let ring = props::Ring {
+            major: terrain_body.major_radius,
+            radius: terrain.config.radius.end,
+        };
+        let mut props = props::Props::new(&mut loader);
+        let mut crawlers = creature::Crawlers::new(&mut loader);
+        if terrain.config.shape == WorldShape::Torus {
+            let ground = |p: nalgebra::Vector3<f32>| {
+                physics
+                    .terrain_surface_point(&terrain_body, rapier3d::math::Vec3::new(p.x, p.y, p.z))
+                    .map(|q| nalgebra::Vector3::new(q.x, q.y, q.z))
+            };
+            let dry = |phi, alpha| props::liquid_at(&liquid, phi, alpha);
+            props.scatter(ring, ground, dry);
+            // The herd grazes a little way down the road from the spawn.
+            let (phi, _) = ring.coords(spawn_pose.translation.vector);
+            let centre = ring.point(phi + 0.12, 0.5 * f32::consts::PI, ring.radius);
+            crawlers.spawn(ring, centre, ground, dry);
+        }
 
         let mut load_landmark = |kind| ModelInstance {
             model: Arc::new(loader.load_model(&landmark::model(kind))),
@@ -888,6 +916,10 @@ impl Game {
             vandal_clock: time::Instant::now(),
             snow,
             ambient,
+            props,
+            crawlers,
+            liquid,
+            ring,
             shake: smooth::Shake::default(),
             contact_phase: ContactPhase::Quiet,
             contact_quiet_elapsed: time::Duration::ZERO,
@@ -3162,6 +3194,20 @@ impl Game {
             let up = self.world_up(xform.translation.vector);
             self.ambient
                 .update(elapsed.as_secs_f32(), xform.translation.vector, up, &stacks);
+            let car = xform.translation.vector;
+            self.props.update(car);
+            let (physics, terrain_body, liquid) = (&self.physics, &self.terrain_body, &self.liquid);
+            self.crawlers.update(
+                elapsed.as_secs_f32(),
+                car,
+                self.ring,
+                |p| {
+                    physics
+                        .terrain_surface_point(terrain_body, rapier3d::math::Vec3::new(p.x, p.y, p.z))
+                        .map(|q| nalgebra::Vector3::new(q.x, q.y, q.z))
+                },
+                |phi, alpha| props::liquid_at(liquid, phi, alpha),
+            );
         } else {
             // No physics ticks while paused; also stop accumulating time.
             self.physics_accumulator = time::Duration::ZERO;
@@ -3190,6 +3236,8 @@ impl Game {
         model_instances.extend(self.car.drawn.iter());
         model_instances.extend(self.snow.instances.iter());
         model_instances.extend(self.ambient.instances.iter());
+        model_instances.extend(self.props.instances.iter());
+        model_instances.extend(self.crawlers.instances.iter());
         if self.scrap_run_phase == ScrapRunPhase::Active {
             model_instances.push(&self.depot_landmark);
         }
@@ -3352,6 +3400,8 @@ impl Drop for Game {
         self.vandal_instance.model.free(self.render.context());
         self.snow.free(self.render.context());
         self.ambient.free(self.render.context());
+        self.props.free(self.render.context());
+        self.crawlers.free(self.render.context());
         for model in &self.car.strut_models {
             model.free(self.render.context());
         }

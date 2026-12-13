@@ -331,14 +331,51 @@ fn lava_ground(c: vec3f, height: f32, p: vec3f, prox: f32, t: f32) -> LavaSurfac
     return s;
 }
 
+// V1 hive world: ochre and olive ground, lilac banks around glowing cyan
+// pools, pale lilac crests and thin teal veins.
+fn hive_ground(c: vec3f, height: f32, p: vec3f, prox: f32, t: f32) -> LavaSurface {
+    let warp = (vec3f(vnoise(p * 0.5), vnoise(p * 0.5 + 4.1), vnoise(p * 0.5 + 8.3)) - 0.5) * 1.6;
+    let cell = floor((p + warp) * 0.45);
+    let h = hash31(cell);
+    var color = mix(vec3f(0.42, 0.40, 0.16), vec3f(0.62, 0.48, 0.20), step(0.5, h));
+    color = mix(color, vec3f(0.56, 0.42, 0.62), step(0.35, prox));
+    color = mix(color, vec3f(0.80, 0.72, 0.86), smoothstep(0.70, 0.74, height));
+    let n = vnoise(p * 0.7 + warp * 0.4);
+    let vein = step(abs(n - 0.5), 0.018) * step(0.55, vnoise(p * 0.15 + 11.0));
+    color = mix(color, vec3f(0.10, 0.36, 0.38), vein);
+    var s: LavaSurface;
+    s.color = color;
+    s.glow = srgb(vec3f(0.10, 0.75, 0.80)) * vein * (0.5 + 0.2 * sin(t * 1.3 + n * 20.0))
+        + srgb(vec3f(0.20, 0.60, 0.75)) * floor(prox * prox * 3.0 + 0.5) / 3.0 * 0.25;
+    return s;
+}
+
+// Glowing cyan pool surface for the hive biome.
+fn hive_pool(p: vec3f, t: f32) -> vec3f {
+    let v = fbm3(p * 0.5 + vec3f(t * 0.04, -t * 0.03, 0.0));
+    var col = vec3f(0.06, 0.40, 0.52);
+    col = mix(col, vec3f(0.14, 0.78, 0.86), step(0.48, v));
+    col = mix(col, vec3f(0.70, 1.00, 0.96), step(0.66, v));
+    return col;
+}
+
+// Lava-world terrain: per-biome albedo, glow and liquid surface, blended by
+// the biome weights and shaded once. Only the lava and hive liquids glow;
+// the swamp keeps the Fostral palette's dull water.
 fn lava_terrain(frag_pos: vec3f, rc: RadialCoordinates, texel: vec4f) -> vec3f {
     let c = pow(texel.rgb, vec3f(1.0 / 2.2));
     let t = g_cyl.time;
+    let w = biome_weights_t(fract(rc.depth / g_cyl.length));
     let prox = lava_proximity(rc, 3.0);
-    let ground = lava_ground(c, texel.a, frag_pos, prox, t);
-    let shaded = shade_terrain(frag_pos, rc, srgb(ground.color)) + ground.glow;
-    let molten = srgb(lava_flow(frag_pos, t));
-    return mix(shaded, molten, lava_class(c));
+    let lava = lava_ground(c, texel.a, frag_pos, prox, t);
+    let hive = hive_ground(c, texel.a, frag_pos, prox, t);
+    let swamp = fostral_palette(texel.rgb, texel.a);
+    let albedo = w.x * srgb(lava.color) + w.y * srgb(hive.color) + w.z * swamp;
+    let glow = w.x * lava.glow + w.y * hive.glow;
+    let shaded = shade_terrain(frag_pos, rc, albedo) + glow;
+    let hot = w.x + w.y;
+    let liquid = (w.x * srgb(lava_flow(frag_pos, t)) + w.y * srgb(hive_pool(frag_pos, t))) / max(hot, 1e-3);
+    return mix(shaded, liquid, lava_class(c) * hot);
 }
 
 // Pastel graded sky with a crisp horizon line. The world is small enough
@@ -377,6 +414,18 @@ fn lava_sky(ray: vec3f, cam_pos: vec3f) -> vec3f {
     return srgb(mix(below, sky, smoothstep(-0.004, 0.004, e)));
 }
 
+// Hive sky: lilac horizon (matching the hive haze) up to deep violet.
+fn hive_sky(ray: vec3f, cam_pos: vec3f) -> vec3f {
+    let rc = cartesian_to_radial(cam_pos);
+    let ground = 0.5 * (g_cyl.radius_start + g_cyl.radius_end) / max(rc.radius, 1e-3);
+    let dip = sqrt(max(1.0 - ground * ground, 0.0));
+    let e = dot(normalize(ray), world_up(cam_pos)) + dip;
+    let band = floor(clamp(e, 0.0, 1.0) * 5.0) / 5.0;
+    var sky = mix(HIVE_HAZE, vec3f(0.50, 0.32, 0.66), smoothstep(0.0, 0.4, band));
+    sky = mix(sky, vec3f(0.22, 0.12, 0.36), smoothstep(0.3, 0.9, band));
+    return srgb(mix(vec3f(0.46, 0.34, 0.50), sky, smoothstep(-0.004, 0.004, e)));
+}
+
 // ===== Sky background =====
 // A fullscreen triangle sampling the environment panorama along the view
 // ray. Drawn before the terrain with depth writes off, so anything the
@@ -405,7 +454,11 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOutput {
 fn fs_sky(in: SkyOutput) -> @location(0) vec4f {
     if (g_cyl.look == LOOK_SABLE) {
         if (g_cyl.world == WORLD_LAVA) {
-            return vec4f(tone(lava_sky(in.ray_dir, in.cam_pos)), 1.0);
+            let w = biome_weights(in.cam_pos);
+            let sky = w.x * lava_sky(in.ray_dir, in.cam_pos)
+                + w.y * hive_sky(in.ray_dir, in.cam_pos)
+                + w.z * sable_sky(in.ray_dir, in.cam_pos);
+            return vec4f(tone(sky), 1.0);
         }
         return vec4f(tone(sable_sky(in.ray_dir, in.cam_pos)), 1.0);
     }

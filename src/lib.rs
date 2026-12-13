@@ -28,7 +28,7 @@ pub mod tin;
 
 pub use camera::Camera;
 use config::Map as MapConfig;
-pub use loader::Loader;
+pub use loader::{LiquidMask, Loader};
 pub use model::{
     Geometry, GeometryDesc, ImageDesc, Material, MaterialDesc, Model, ModelDesc, ModelInstance, VertexDesc,
 };
