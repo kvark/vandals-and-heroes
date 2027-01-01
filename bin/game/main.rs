@@ -10,6 +10,7 @@ use std::{f32, path, sync::Arc, thread};
 use web_time as time;
 
 mod assets;
+mod ambient;
 mod beacon;
 mod landmark;
 mod chase;
@@ -491,6 +492,8 @@ pub struct Game {
     /// landing pattern shows where the *physics* surface sits, exposing any
     /// mismatch with the visual heightmap.
     snow: snow::Snow,
+    /// Visual-only embers and exhaust smoke.
+    ambient: ambient::Ambient,
     /// Quiet / Threat / Cleared contact mission hook (vandals spotted).
     contact_phase: ContactPhase,
     /// Accumulated wall-clock time spent in Driving while Quiet (auto-contact).
@@ -769,6 +772,8 @@ impl Game {
             spawn_axial,
         );
 
+        let ambient = ambient::Ambient::new(&mut loader);
+
         let mut load_landmark = |kind| ModelInstance {
             model: Arc::new(loader.load_model(&landmark::model(kind))),
             transform: nalgebra::Isometry3::identity(),
@@ -868,6 +873,7 @@ impl Game {
             vandal_instance,
             vandal_clock: time::Instant::now(),
             snow,
+            ambient,
             contact_phase: ContactPhase::Quiet,
             contact_quiet_elapsed: time::Duration::ZERO,
             threat_started: None,
@@ -3035,6 +3041,13 @@ impl Game {
                 self.physics_accumulator = time::Duration::ZERO;
             }
             self.follow_camera(elapsed);
+            let xform = self.car.chassis_instance.transform;
+            let stacks = [-0.2f32, 0.2].map(|z| {
+                (xform * nalgebra::Point3::new(0.80, 0.37, z)).coords
+            });
+            let up = self.world_up(xform.translation.vector);
+            self.ambient
+                .update(elapsed.as_secs_f32(), xform.translation.vector, up, &stacks);
         } else {
             // No physics ticks while paused; also stop accumulating time.
             self.physics_accumulator = time::Duration::ZERO;
@@ -3054,10 +3067,15 @@ impl Game {
             self.vandal_instance.transform = self.vandal_pose();
         }
         let mut model_instances: Vec<&ModelInstance> =
-            Vec::with_capacity(4 + self.car.wheel_instances.len() + self.snow.instances.len());
+            Vec::with_capacity(
+                4 + self.car.wheel_instances.len()
+                    + self.snow.instances.len()
+                    + self.ambient.instances.len(),
+            );
         model_instances.push(&self.car.chassis_instance);
         model_instances.extend(self.car.wheel_instances.iter().filter_map(|o| o.as_ref()));
         model_instances.extend(self.snow.instances.iter());
+        model_instances.extend(self.ambient.instances.iter());
         if self.scrap_run_phase == ScrapRunPhase::Active {
             model_instances.push(&self.depot_landmark);
         }
@@ -3215,6 +3233,7 @@ impl Drop for Game {
         self.ridge_landmark.model.free(self.render.context());
         self.vandal_instance.model.free(self.render.context());
         self.snow.free(self.render.context());
+        self.ambient.free(self.render.context());
         self.render.deinit();
     }
 }

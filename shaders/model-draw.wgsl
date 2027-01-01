@@ -95,6 +95,10 @@ const MODEL_AMBIENT: f32 = 0.3;
 fn fs_model(vi: VertexOutput) -> @location(0) vec4f {
     let base_color = textureSample(g_base_color, g_sampler, vi.tex_coords);
     let albedo = vi.base_color_factor * base_color;
+    // Emissive convention: a base colour alpha above 1 is glow strength
+    // (1 = fully self-lit), so embers and lamps skip the light ramp.
+    let glow = clamp(albedo.a - 1.0, 0.0, 1.0);
+    let alpha = min(albedo.a, 1.0);
     // Non-reflective shading: treat the "sun" as the radial-outward direction
     // (matches the inward gravity convention). Lambert against that direction
     // gives the silhouette some shape without sampling any env-map colour.
@@ -105,8 +109,10 @@ fn fs_model(vi: VertexOutput) -> @location(0) vec4f {
     let local = shade_local_lights(g_lights, vi.world_pos, vi.world_normal);
     if (g_cyl.look == LOOK_SABLE) {
         let lit = toon_lit(vi.world_pos, normalize(vi.world_normal), vis);
-        return vec4f(tone(toon_shade(albedo.rgb, lit) + albedo.rgb * toon_band(local)), albedo.a);
+        let shaded = toon_shade(albedo.rgb, lit) + albedo.rgb * toon_band(local);
+        return vec4f(tone(mix(shaded, albedo.rgb, glow)), alpha);
     }
     // Local lights are additive radiance on top of the env/radial term.
-    return vec4f(tone(albedo.rgb * light * vis + albedo.rgb * local), albedo.a);
+    let shaded = albedo.rgb * light * vis + albedo.rgb * local;
+    return vec4f(tone(mix(shaded, albedo.rgb, glow)), alpha);
 }
