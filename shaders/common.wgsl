@@ -57,6 +57,12 @@ struct CylParams {
     gamma: f32,
     // LOOK_CLASSIC / LOOK_SABLE; see the "Sable look" section below.
     look: u32,
+    // WORLD_FOSTRAL / WORLD_LAVA: which palette the Sable look paints.
+    world: u32,
+    // Seconds since the renderer started; animates lava and sky smoke.
+    time: f32,
+    _pad0: u32,
+    _pad1: u32,
 }
 var<uniform> g_cyl: CylParams;
 
@@ -220,7 +226,18 @@ const LOOK_CLASSIC: u32 = 0u;
 const LOOK_SABLE: u32 = 1u;
 // Shadow band: darker and slightly cooler than the lit band.
 const TOON_SHADE: vec3f = vec3f(0.42, 0.40, 0.52);
+const TOON_SHADE_LAVA: vec3f = vec3f(0.34, 0.26, 0.38);
 const TOON_EDGE: f32 = 0.25;
+
+// Which world palette the Sable look paints (see Look/World in render.rs).
+const WORLD_FOSTRAL: u32 = 0u;
+const WORLD_LAVA: u32 = 1u;
+
+// Distance haze colour (sRGB) and strength; the sky horizon matches it so
+// far ground melts into the skyline.
+fn world_haze() -> vec3f {
+    return select(vec3f(0.98, 0.92, 0.78), vec3f(0.93, 0.42, 0.20), g_cyl.world == WORLD_LAVA);
+}
 
 // Palette constants are authored as sRGB; shading happens in linear space.
 fn srgb(c: vec3f) -> vec3f {
@@ -257,7 +274,8 @@ fn hard_step(edge: f32, x: f32) -> f32 {
 }
 
 fn toon_shade(albedo: vec3f, lit: f32) -> vec3f {
-    return albedo * mix(TOON_SHADE, vec3f(1.0), lit);
+    let shade = select(TOON_SHADE, TOON_SHADE_LAVA, g_cyl.world == WORLD_LAVA);
+    return albedo * mix(shade, vec3f(1.0), lit);
 }
 
 // Local lights (headlights, beacons) step into flat pools of light.

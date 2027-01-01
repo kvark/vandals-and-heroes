@@ -143,10 +143,15 @@ struct CylParams {
     gamma: f32,
     /// `Look` discriminant, matching LOOK_* in shaders/common.wgsl.
     look: u32,
+    /// `World` discriminant, matching WORLD_* in shaders/common.wgsl.
+    world: u32,
+    /// Seconds since the renderer started.
+    time: f32,
+    _pad: [u32; 2],
 }
 
 impl CylParams {
-    fn new(config: &crate::MapConfig, gamma: f32, look: Look) -> Self {
+    fn new(config: &crate::MapConfig, gamma: f32, look: Look, world: World, time: f32) -> Self {
         Self {
             radius_start: config.radius.start,
             radius_end: config.radius.end,
@@ -160,6 +165,9 @@ impl CylParams {
             major_radius: config.length / std::f32::consts::TAU,
             gamma,
             look: look as u32,
+            world: world as u32,
+            time,
+            _pad: [0; 2],
         }
     }
 }
@@ -276,6 +284,27 @@ impl Look {
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var("VH_LOOK").is_ok_and(|v| v == "classic") {
             return Self::Classic;
+        }
+        Self::default()
+    }
+}
+
+/// Palette the Sable look paints the planet with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum World {
+    /// V1 Fostral swamp: green plains, ochre crests, teal water.
+    Fostral = 0,
+    /// V1 lava world: glowing lakes, dark basalt, cracked crust.
+    #[default]
+    Lava = 1,
+}
+
+impl World {
+    /// `VH_WORLD=fostral` selects the swamp palette natively.
+    fn from_env() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var("VH_WORLD").is_ok_and(|v| v == "fostral") {
+            return Self::Fostral;
         }
         Self::default()
     }
@@ -475,6 +504,8 @@ pub struct Render {
     /// See `CameraParams::gamma`.
     gamma: f32,
     look: Look,
+    world: World,
+    start_time: web_time::Instant,
     depth_texture: super::Texture,
     shadow_texture: super::Texture,
     terrain_sampler: gpu::Sampler,
@@ -592,6 +623,8 @@ impl Render {
             },
             surface_format: surface_info.format,
             look: Look::from_env(),
+            world: World::from_env(),
+            start_time: web_time::Instant::now(),
             depth_texture,
             shadow_texture,
             terrain_sampler: gpu_context.create_sampler(gpu::SamplerDesc {
@@ -780,6 +813,14 @@ impl Render {
         self.look = look;
     }
 
+    pub fn world(&self) -> World {
+        self.world
+    }
+
+    pub fn set_world(&mut self, world: World) {
+        self.world = world;
+    }
+
     pub fn context(&self) -> &gpu::Context {
         &self.gpu_context
     }
@@ -875,7 +916,13 @@ impl Render {
             half_plane,
             clip: [camera.clip.start, camera.clip.end],
         };
-        let cyl_params = CylParams::new(&terrain.config, self.gamma, self.look);
+        let cyl_params = CylParams::new(
+            &terrain.config,
+            self.gamma,
+            self.look,
+            self.world,
+            self.start_time.elapsed().as_secs_f32(),
+        );
         // Fall back to the white dummy texture so the env-modulated lighting still
         // shows the albedo when no environment map is configured.
         let env_view = terrain
