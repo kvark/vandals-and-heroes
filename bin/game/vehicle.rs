@@ -472,6 +472,22 @@ pub fn vandal_model() -> ModelDesc {
     }
 }
 
+/// Shock housing, fixed to the hull. Runs along local +Y from its origin.
+pub fn strut_housing_model() -> ModelDesc {
+    let mut b = Builder::new("strut housing", 1);
+    b.tube(pt(0.0, 0.0, 0.0), pt(0.0, 0.14, 0.0), 0.028, 0.028, 8, Tile::Carbon, true);
+    b.tube(pt(0.0, 0.03, 0.0), pt(0.0, 0.11, 0.0), 0.036, 0.036, 8, Tile::Brass, true);
+    model_from(vec![b], "strut atlas")
+}
+
+/// Polished rod, fixed to the wheel hub. Runs along local +Y from its origin.
+pub fn strut_rod_model() -> ModelDesc {
+    let mut b = Builder::new("strut rod", 1);
+    b.tube(pt(0.0, 0.0, 0.0), pt(0.0, 0.14, 0.0), 0.015, 0.015, 6, Tile::Steel, true);
+    b.tube(pt(0.0, 0.0, 0.0), pt(0.0, 0.03, 0.0), 0.024, 0.024, 6, Tile::Bone, true);
+    model_from(vec![b], "strut atlas")
+}
+
 // ---------------------------------------------------------------------------
 // Atlas painting
 // ---------------------------------------------------------------------------
