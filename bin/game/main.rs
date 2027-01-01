@@ -1,11 +1,9 @@
 use blade_graphics as gpu;
 use vandals_and_heroes::{
-    Camera, GeometryDesc, Loader, LocalLight, LocalLightKind, MaterialDesc, ModelDesc,
-    ModelInstance, Physics, PhysicsBodyHandle, Recorder, Render, Terrain, TerrainBody,
-    VertexDesc, config, config::WorldShape, tin,
+    Camera, Loader, LocalLight, LocalLightKind, ModelDesc, ModelInstance, Physics,
+    PhysicsBodyHandle, Recorder, Render, Terrain, TerrainBody, config, config::WorldShape, tin,
 };
 
-use nalgebra::Matrix4;
 use std::{f32, path, sync::Arc, thread};
 // std clocks panic on wasm32; web-time supports both Instant and SystemTime
 // in browsers and re-exports std on native.
@@ -18,6 +16,25 @@ mod chase;
 mod navigation;
 mod recovery;
 mod snow;
+mod vehicle;
+
+/// Half track the wheel meshes are drawn at. The physics track is narrower at
+/// the front (car.ron keeps the tuned handling), so each wheel mesh slides out
+/// along its own axle to this distance; purely visual.
+const VISUAL_HALF_TRACK: f32 = 0.40;
+
+fn outboard_wheel_pose(
+    w: &Wheel,
+    pose: nalgebra::Isometry3<f32>,
+) -> nalgebra::Isometry3<f32> {
+    let z = w.anchor_local.z;
+    let extra = (VISUAL_HALF_TRACK - z.abs()).max(0.0) * z.signum();
+    let shift = pose.rotation * nalgebra::Vector3::new(0.0, 0.0, extra);
+    nalgebra::Isometry3::from_parts(
+        nalgebra::Translation3::from(pose.translation.vector + shift),
+        pose.rotation,
+    )
+}
 
 pub struct Wheel {
     pub rigid_body: rapier3d::dynamics::RigidBodyHandle,
@@ -381,7 +398,7 @@ const STEER_MAX_FORCE: f32 = 50.0;
 /// extent of 0.08 m (full width 0.16 m). Matching this here makes the
 /// procedural front wheels the same thickness as the rear pair the
 /// player sees on the model.
-const WHEEL_HALF_WIDTH: f32 = 0.08;
+const WHEEL_HALF_WIDTH: f32 = 0.09;
 /// Scale applied to the procedural wheel mesh radius (which otherwise
 /// equals the physics collider radius from car.ron). 1.0 = render the
 /// mesh at the same radius the physics uses; the GLB-baked rear wheels
@@ -406,102 +423,6 @@ const SUSPENSION_MAX_FORCE: f32 = 500.0;
 /// every car follows this same orientation.
 fn car_forward_local() -> nalgebra::Vector3<f32> {
     -nalgebra::Vector3::x()
-}
-
-/// Build a closed cylinder mesh centred at the origin, with its axle along
-/// local +Z, suitable for rendering a wheel attached to a rigid body whose
-/// spin axis is local Z. Returns a single-material ModelDesc with a dark
-/// tire-coloured material — uploadable through `Loader::load_model`.
-fn create_wheel_mesh_desc(radius: f32, half_width: f32) -> ModelDesc {
-    use nalgebra::{Point2, Point3, Vector3};
-    const SEGMENTS: usize = 16;
-    // 4 ring vertices per segment (side+top, side+bot, cap+top, cap+bot) plus
-    // 2 cap centers. Caps need their own +Z/-Z normals — sharing the side
-    // vertices' radial-outward normals across the cap triangles smooths the
-    // edge into a sphere instead of a cylinder.
-    let mut vertices: Vec<VertexDesc> = Vec::with_capacity(SEGMENTS * 4 + 2);
-    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(SEGMENTS * 4);
-
-    for i in 0..SEGMENTS {
-        let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
-        let (s, c) = angle.sin_cos();
-        let outward = Vector3::new(c, s, 0.0);
-        let u = i as f32 / SEGMENTS as f32;
-        // Side-wall pair (radial-outward normal, used by the tread quads).
-        vertices.push(VertexDesc {
-            pos: Point3::new(radius * c, radius * s, half_width),
-            tex_coords: Point2::new(u, 0.0),
-            normal: outward,
-        });
-        vertices.push(VertexDesc {
-            pos: Point3::new(radius * c, radius * s, -half_width),
-            tex_coords: Point2::new(u, 1.0),
-            normal: outward,
-        });
-        // Cap-edge pair (axis-aligned normal, used by the cap triangle fans).
-        vertices.push(VertexDesc {
-            pos: Point3::new(radius * c, radius * s, half_width),
-            tex_coords: Point2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
-            normal: Vector3::new(0.0, 0.0, 1.0),
-        });
-        vertices.push(VertexDesc {
-            pos: Point3::new(radius * c, radius * s, -half_width),
-            tex_coords: Point2::new(0.5 + 0.5 * c, 0.5 + 0.5 * s),
-            normal: Vector3::new(0.0, 0.0, -1.0),
-        });
-    }
-    let top_center = vertices.len() as u32;
-    vertices.push(VertexDesc {
-        pos: Point3::new(0.0, 0.0, half_width),
-        tex_coords: Point2::new(0.5, 0.5),
-        normal: Vector3::new(0.0, 0.0, 1.0),
-    });
-    let bot_center = vertices.len() as u32;
-    vertices.push(VertexDesc {
-        pos: Point3::new(0.0, 0.0, -half_width),
-        tex_coords: Point2::new(0.5, 0.5),
-        normal: Vector3::new(0.0, 0.0, -1.0),
-    });
-
-    for i in 0..SEGMENTS {
-        let next = (i + 1) % SEGMENTS;
-        let s0 = (i * 4) as u32; // side top
-        let s1 = (i * 4 + 1) as u32; // side bot
-        let ct0 = (i * 4 + 2) as u32; // cap top
-        let cb0 = (i * 4 + 3) as u32; // cap bot
-        let s2 = (next * 4) as u32;
-        let s3 = (next * 4 + 1) as u32;
-        let ct1 = (next * 4 + 2) as u32;
-        let cb1 = (next * 4 + 3) as u32;
-        indices.push([s0, s1, s2]);
-        indices.push([s1, s3, s2]);
-        indices.push([top_center, ct1, ct0]);
-        indices.push([bot_center, cb0, cb1]);
-    }
-
-    let materials = vec![
-        // Default sentinel material at index 0 — Loader::read_gltf does the
-        // same; load_model copies whatever's in slot 0 verbatim.
-        MaterialDesc::default(),
-        MaterialDesc {
-            name: Some("tire".to_string()),
-            base_color_factor: [0.4, 0.4, 0.4, 1.0],
-            normal_scale: 0.0,
-            transparent: false,
-        },
-    ];
-    let geometry = GeometryDesc {
-        name: "procedural_wheel".to_string(),
-        vertices,
-        indices,
-        index_type: Some(gpu::IndexType::U32),
-        transform: nalgebra::Matrix4::identity(),
-        material_index: 1,
-    };
-    ModelDesc {
-        materials,
-        geometries: vec![geometry],
-    }
 }
 
 pub struct Game {
@@ -563,6 +484,9 @@ pub struct Game {
     beacon_route: Vec<nalgebra::Vector3<f32>>,
     depot_landmark: ModelInstance,
     ridge_landmark: ModelInstance,
+    /// Raider mechos drawn at the chase proxy position while a chase is live.
+    vandal_instance: ModelInstance,
+    vandal_clock: time::Instant,
     /// Debug snow: tiny rapier balls falling from the outer shell. Their
     /// landing pattern shows where the *physics* surface sits, exposing any
     /// mismatch with the visual heightmap.
@@ -853,6 +777,12 @@ impl Game {
         };
         let depot_landmark = load_landmark(landmark::Kind::Depot);
         let ridge_landmark = load_landmark(landmark::Kind::Ridge);
+        let vandal_instance = ModelInstance {
+            model: Arc::new(loader.load_model(&vehicle::vandal_model())),
+            transform: nalgebra::Isometry3::identity(),
+            geometry_filter: None,
+            casts_shadow: true,
+        };
 
         let submission = loader.finish();
         render.accept_submission(submission);
@@ -935,6 +865,8 @@ impl Game {
             beacon_route: Vec::new(),
             depot_landmark,
             ridge_landmark,
+            vandal_instance,
+            vandal_clock: time::Instant::now(),
             snow,
             contact_phase: ContactPhase::Quiet,
             contact_quiet_elapsed: time::Duration::ZERO,
@@ -1040,11 +972,7 @@ impl Game {
             &car_path.join("car.ron"),
         ))
         .expect("Unable to parse the car config");
-        let model_desc = Loader::read_gltf_data(
-            &assets::read(&car_path.join("body.glb")),
-            &car_path.join("body.glb"),
-            Matrix4::identity().scale(car_config.scale),
-        );
+        let model_desc = vehicle::body_model(car_config.scale);
         let mut model = loader.load_model(&model_desc);
         // Apply the car-wide body tint into each material's base color factor.
         // Skip materials whose name contains "wheel" so tires (typically dark
@@ -1263,7 +1191,7 @@ impl Game {
         // lets the player see the steering response.
         let wheel_radius = car_config.wheels.first().map(|w| w.radius).unwrap_or(0.15);
         let wheel_model_desc =
-            create_wheel_mesh_desc(wheel_radius * WHEEL_MESH_RADIUS_SCALE, WHEEL_HALF_WIDTH);
+            vehicle::wheel_model(wheel_radius * WHEEL_MESH_RADIUS_SCALE, WHEEL_HALF_WIDTH);
         let wheel_model = Arc::new(loader.load_model(&wheel_model_desc));
         // Only render procedural meshes for the front (steered) wheels.
         // OxidizeMonk's GLB already includes baked-in rear wheels, so drawing
@@ -1271,10 +1199,7 @@ impl Game {
         let wheel_instances: Vec<Option<ModelInstance>> = wheels
             .iter()
             .map(|w| {
-                if !w.is_steering {
-                    return None;
-                }
-                let pose = physics.get_transform(w.rigid_body);
+                let pose = outboard_wheel_pose(w, physics.get_transform(w.rigid_body));
                 Some(ModelInstance {
                     model: wheel_model.clone(),
                     transform: pose,
@@ -1412,7 +1337,7 @@ impl Game {
         // visibly spin (AngZ) and turn (AngY) with their rigid bodies.
         for (wi, w) in self.car.wheels.iter().enumerate() {
             if let Some(Some(inst)) = self.car.wheel_instances.get_mut(wi) {
-                inst.transform = self.physics.get_transform(w.rigid_body);
+                inst.transform = outboard_wheel_pose(w, self.physics.get_transform(w.rigid_body));
             }
         }
         // Sync debug-snow render instances and recycle settled particles.
@@ -1494,7 +1419,7 @@ impl Game {
         self.car.chassis_instance.transform = pose;
         for (wi, w) in self.car.wheels.iter().enumerate() {
             if let Some(Some(inst)) = self.car.wheel_instances.get_mut(wi) {
-                inst.transform = self.physics.get_transform(w.rigid_body);
+                inst.transform = outboard_wheel_pose(w, self.physics.get_transform(w.rigid_body));
             }
         }
         self.jump_charge_start = None;
@@ -2442,6 +2367,32 @@ impl Game {
         );
     }
 
+    /// Pose of the raider mechos: nose (-X) toward the player, hull level
+    /// with the local up, bobbing gently on its thrusters.
+    fn vandal_pose(&self) -> nalgebra::Isometry3<f32> {
+        let marker = self.contact_marker_pos;
+        let up = self.world_up(marker);
+        let car = self.car.chassis_instance.transform.translation.vector;
+        let to_car = car - marker;
+        let flat = to_car - up * up.dot(&to_car);
+        let dir = flat.try_normalize(1e-4).unwrap_or_else(|| {
+            let fwd = self.car.chassis_instance.transform.rotation * car_forward_local();
+            -(fwd - up * up.dot(&fwd)).try_normalize(1e-4).unwrap_or(nalgebra::Vector3::x())
+        });
+        let x_axis = -dir;
+        let z_axis = x_axis.cross(&up);
+        let rot = nalgebra::Rotation3::from_matrix_unchecked(nalgebra::Matrix3::from_columns(&[
+            x_axis, up, z_axis,
+        ]));
+        let t = self.vandal_clock.elapsed().as_secs_f32();
+        // The proxy floats 1.5 m over the road; sit the hull just under it.
+        let pos = marker - up * 0.75 + up * (0.12 * (t * 3.1).sin());
+        nalgebra::Isometry3::from_parts(
+            nalgebra::Translation3::from(pos),
+            nalgebra::UnitQuaternion::from_rotation_matrix(&rot),
+        )
+    }
+
     /// Stop / despawn the chase proxy (threat clear or scrap-run assign).
     fn despawn_vandal_chase(&mut self) {
         self.vandal_chase_active = false;
@@ -3099,8 +3050,11 @@ impl Game {
             self.refresh_window_title();
         }
 
+        if self.vandal_chase_active {
+            self.vandal_instance.transform = self.vandal_pose();
+        }
         let mut model_instances: Vec<&ModelInstance> =
-            Vec::with_capacity(3 + self.car.wheel_instances.len() + self.snow.instances.len());
+            Vec::with_capacity(4 + self.car.wheel_instances.len() + self.snow.instances.len());
         model_instances.push(&self.car.chassis_instance);
         model_instances.extend(self.car.wheel_instances.iter().filter_map(|o| o.as_ref()));
         model_instances.extend(self.snow.instances.iter());
@@ -3109,6 +3063,9 @@ impl Game {
         }
         if self.ridge_cache_phase == RidgeCachePhase::Active {
             model_instances.push(&self.ridge_landmark);
+        }
+        if self.vandal_chase_active {
+            model_instances.push(&self.vandal_instance);
         }
         let lights = self.build_local_lights();
         self.render
@@ -3256,6 +3213,7 @@ impl Drop for Game {
         }
         self.depot_landmark.model.free(self.render.context());
         self.ridge_landmark.model.free(self.render.context());
+        self.vandal_instance.model.free(self.render.context());
         self.snow.free(self.render.context());
         self.render.deinit();
     }

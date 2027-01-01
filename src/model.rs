@@ -19,11 +19,19 @@ pub struct GeometryDesc {
     pub material_index: usize,
 }
 
+/// CPU-side pixels for a material texture (RGBA8, sRGB, tightly packed rows).
+pub struct ImageDesc {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Default)]
 pub struct MaterialDesc {
     pub name: Option<String>,
-    // TODO: base_color_texture
     pub base_color_factor: [f32; 4],
+    /// Optional base colour map, RGBA8 sRGB, uploaded when the model loads.
+    pub base_color_image: Option<ImageDesc>,
     // TODO: normal_texture
     pub normal_scale: f32,
     pub transparent: bool,

@@ -37,7 +37,6 @@ pub fn read(path: &Path) -> Cow<'static, [u8]> {
         }
         "data/envs/Fostral.png" => include_bytes!("../../data/envs/Fostral.png"),
         "data/cars/OxidizeMonk/car.ron" => include_bytes!("../../data/cars/OxidizeMonk/car.ron"),
-        "data/cars/OxidizeMonk/body.glb" => include_bytes!("../../data/cars/OxidizeMonk/body.glb"),
         other => panic!("asset {other} is not embedded in the web build"),
     };
     Cow::Borrowed(bytes)

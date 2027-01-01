@@ -189,6 +189,7 @@ impl<'a> Loader<'a> {
                 base_color_factor: pbr.base_color_factor(),
                 normal_scale: g_material.normal_texture().map_or(0.0, |info| info.scale()),
                 transparent: g_material.alpha_mode() != gltf::material::AlphaMode::Opaque,
+                base_color_image: None,
             });
         }
 
@@ -319,7 +320,14 @@ impl<'a> Loader<'a> {
             .materials
             .iter()
             .map(|material| Material {
-                base_color_texture: None,
+                base_color_texture: material.base_color_image.as_ref().map(|image| {
+                    let extent = Extent {
+                        width: image.width,
+                        height: image.height,
+                        depth: 1,
+                    };
+                    self.load_image("material", extent, &image.rgba)
+                }),
                 base_color_factor: material.base_color_factor,
                 normal_texture: None,
                 normal_scale: material.normal_scale,
@@ -333,6 +341,11 @@ impl<'a> Loader<'a> {
     }
 
     pub fn load_terrain(&mut self, extent: Extent, buf: &[u8]) -> Texture {
+        self.load_image("terrain", extent, buf)
+    }
+
+    /// Upload tightly packed RGBA8 sRGB pixels as a sampled 2D texture.
+    pub fn load_image(&mut self, name: &str, extent: Extent, buf: &[u8]) -> Texture {
         let stage_buffer = self.context.create_buffer(gpu::BufferDesc {
             name: "stage png",
             size: buf.len() as u64,
@@ -348,14 +361,14 @@ impl<'a> Loader<'a> {
         let mut texture = Texture::default();
         texture.init_2d(
             self.context,
-            "terrain",
+            name,
             gpu::TextureFormat::Rgba8UnormSrgb,
             extent,
             gpu::TextureUsage::COPY | gpu::TextureUsage::RESOURCE,
         );
 
         self.encoder.init_texture(texture.raw());
-        if let mut pass = self.encoder.transfer("terraian init") {
+        if let mut pass = self.encoder.transfer("image init") {
             pass.copy_buffer_to_texture(
                 stage_buffer.into(),
                 extent.width * 4,
