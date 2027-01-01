@@ -62,6 +62,6 @@ fn fs_outline(@builtin(position) frag: vec4f) -> @location(0) vec4f {
     let haze = select(haze_amount * smoothstep(haze_start * far, 0.8 * far, z), 0.0, is_sky);
     // Composite haze, then ink, as one straight-alpha blend.
     let a = 1.0 - (1.0 - haze) * (1.0 - ink);
-    let rgb = (srgb(world_haze()) * haze * (1.0 - ink) + srgb(INK) * ink) / max(a, 1e-4);
+    let rgb = (srgb(world_haze(g_camera.pos)) * haze * (1.0 - ink) + srgb(INK) * ink) / max(a, 1e-4);
     return vec4f(tone(rgb), a);
 }

@@ -539,6 +539,17 @@ impl<'a> Loader<'a> {
     /// shrinking them keeps the single-threaded TIN build, the GPU buffers,
     /// and the shadow map inside browser budgets.
     pub fn load_png_data(&mut self, data: &[u8], downsample: u32) -> (Texture, Extent, Vec<u8>) {
+        let (texture, extent, alpha, _) = self.load_png_data_masked(data, downsample);
+        (texture, extent, alpha)
+    }
+
+    /// Like `load_png_data`, plus a coarse CPU mask of where the map's
+    /// liquid class (the blue-grey pits) lies, for placing things on dry land.
+    pub fn load_png_data_masked(
+        &mut self,
+        data: &[u8],
+        downsample: u32,
+    ) -> (Texture, Extent, Vec<u8>, LiquidMask) {
         let decoder = png::Decoder::new(std::io::Cursor::new(data));
         let mut reader = decoder.read_info().unwrap();
         let mut vec = vec![0u8; reader.output_buffer_size().unwrap()];
@@ -567,8 +578,73 @@ impl<'a> Loader<'a> {
         // Map is laid out as RGBA8 — see shaders/terrain-mesh.wgsl: ground_radius is mixed by texel.a.
         let pixel_count = (extent.width as usize) * (extent.height as usize);
         let alpha: Vec<u8> = (0..pixel_count).map(|i| vec[i * 4 + 3]).collect();
+        let mask = LiquidMask::from_rgba(&vec, extent.width, extent.height, 512);
         let texture = self.load_terrain(extent, vec.as_slice());
-        (texture, extent, alpha)
+        (texture, extent, alpha, mask)
+    }
+}
+
+/// Coarse map of the liquid colour class (see `lava_class` in
+/// shaders/terrain-mesh.wgsl: blue exceeding green by ~3%). Each cell stores
+/// the fraction of liquid texels; lookups take texture (u, v) and wrap.
+pub struct LiquidMask {
+    width: u32,
+    height: u32,
+    cells: Vec<u8>,
+}
+
+impl LiquidMask {
+    /// Build from tightly packed RGBA8 with about `target_width` cells across.
+    pub fn from_rgba(rgba: &[u8], width: u32, height: u32, target_width: u32) -> Self {
+        let cell = (width / target_width.max(1)).max(1);
+        let (w, h) = ((width / cell).max(1), (height / cell).max(1));
+        let mut count = vec![0u32; (w * h) as usize];
+        for y in 0..h * cell {
+            for x in 0..w * cell {
+                let i = ((y * width + x) as usize) * 4;
+                if rgba[i + 2] as i32 - rgba[i + 1] as i32 > 8 {
+                    count[((y / cell) * w + x / cell) as usize] += 1;
+                }
+            }
+        }
+        let full = (cell * cell) as f32;
+        let cells = count.iter().map(|&n| (n as f32 / full * 255.0) as u8).collect();
+        Self { width: w, height: h, cells }
+    }
+
+    /// Fraction 0..=1 of liquid around texture coordinate (u, v).
+    pub fn fraction(&self, u: f32, v: f32) -> f32 {
+        let x = ((u.rem_euclid(1.0) * self.width as f32) as u32).min(self.width - 1);
+        let y = ((v.rem_euclid(1.0) * self.height as f32) as u32).min(self.height - 1);
+        self.cells[(y * self.width + x) as usize] as f32 / 255.0
+    }
+
+    /// True when a quarter or more of the cell around (u, v) is liquid.
+    pub fn is_liquid(&self, u: f32, v: f32) -> bool {
+        self.fraction(u, v) > 0.25
+    }
+}
+
+#[cfg(test)]
+mod liquid_tests {
+    use super::LiquidMask;
+
+    #[test]
+    fn mask_marks_blue_pits_and_wraps() {
+        // 8x4 map: the left half is a blue pit, the right half sage ground.
+        let (w, h) = (8u32, 4u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let px = if x < 4 { [90, 100, 130, 40] } else { [120, 130, 100, 200] };
+                rgba[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let m = LiquidMask::from_rgba(&rgba, w, h, 4);
+        assert!(m.is_liquid(0.1, 0.5));
+        assert!(!m.is_liquid(0.8, 0.5));
+        assert!(m.is_liquid(1.1, -0.5));
     }
 }
 

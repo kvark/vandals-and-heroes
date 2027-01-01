@@ -235,8 +235,33 @@ const WORLD_LAVA: u32 = 1u;
 
 // Distance haze colour (sRGB) and strength; the sky horizon matches it so
 // far ground melts into the skyline.
-fn world_haze() -> vec3f {
-    return select(vec3f(0.98, 0.92, 0.78), vec3f(0.93, 0.42, 0.20), g_cyl.world == WORLD_LAVA);
+fn world_haze(p: vec3f) -> vec3f {
+    if (g_cyl.world != WORLD_LAVA) {
+        return vec3f(0.98, 0.92, 0.78);
+    }
+    let w = biome_weights(p);
+    return w.x * vec3f(0.93, 0.42, 0.20) + w.y * HIVE_HAZE + w.z * SWAMP_HAZE;
+}
+
+// Lava-world biomes are bands around the torus ring (the fraction of the
+// way round, 0 at phi = 0): lava, then the violet hive from 0.42, the swamp
+// from 0.72 and lava again from 0.95, with short blends between. Mirrored
+// by props::biome_at on the CPU. Returns (lava, hive, swamp) weights.
+const HIVE_HAZE: vec3f = vec3f(0.70, 0.56, 0.84);
+const SWAMP_HAZE: vec3f = vec3f(0.80, 0.86, 0.62);
+
+fn biome_weights_t(t: f32) -> vec3f {
+    let hive = smoothstep(0.40, 0.44, t) * (1.0 - smoothstep(0.70, 0.74, t));
+    let swamp = smoothstep(0.70, 0.74, t) * (1.0 - smoothstep(0.93, 0.97, t));
+    return vec3f(1.0 - hive - swamp, hive, swamp);
+}
+
+fn biome_weights(p: vec3f) -> vec3f {
+    if (g_cyl.world_shape != SHAPE_TORUS) {
+        return vec3f(1.0, 0.0, 0.0);
+    }
+    let rc = cartesian_to_radial(p);
+    return biome_weights_t(fract(rc.depth / g_cyl.length));
 }
 
 // Palette constants are authored as sRGB; shading happens in linear space.
